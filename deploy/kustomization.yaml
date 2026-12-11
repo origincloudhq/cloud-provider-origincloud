@@ -1,0 +1,35 @@
+# Installs the Origin cloud controller manager, the cloud provider
+# `origincloud`, on a Kubernetes cluster whose nodes are Origin Cloud
+# instances:
+#
+#   kubectl apply -k deploy/      (after naming the cluster, see README)
+#
+# The kubelets must run with --cloud-provider=external; see the README.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: kube-system
+
+resources:
+  - rbac.yaml
+  - deployment.yaml
+
+# The cloud controller manager's settings, the one place to set them. Set
+# them in an overlay (see README) rather than here.
+#
+# - CLUSTER_NAME becomes --cluster-name. It tags every load balancer, target
+#   group, listener and floating IP the provider creates, and the instances
+#   load balancers forward to, so two clusters in one project need different
+#   names. Required: empty, the cloud controller manager refuses to start.
+# - ORIGINCLOUD_REGION is the region whose API to call. Optional: empty, the
+#   API's regionless endpoint is used.
+configMapGenerator:
+  - name: origincloud-cloud-controller-manager
+    literals:
+      - CLUSTER_NAME=
+      - ORIGINCLOUD_REGION=
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: origincloud-cloud-controller-manager
+    includeSelectors: false

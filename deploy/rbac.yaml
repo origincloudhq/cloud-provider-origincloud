@@ -1,0 +1,109 @@
+# What the cloud controller manager may do in the Kubernetes API: upstream's
+# system:cloud-controller-manager role, for the controllers it runs
+# (cloud-node-controller, cloud-node-lifecycle-controller and
+# service-lb-controller). All of them run as this one
+# service account (no --use-service-account-credentials), so upstream's
+# serviceaccounts and serviceaccounts/token rules are left out, and so are
+# its persistentvolumes and endpoints rules, which serve controllers it
+# doesn't run.
+#
+# hack/check_rbac.py fails when a permission the controllers need is
+# missing; hack/check-manifests.sh runs it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: origincloud-cloud-controller-manager
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: origincloud-cloud-controller-manager
+rules:
+  # cloud-node sets a new node's provider ID, labels and addresses and
+  # removes its uninitialized taint; cloud-node-lifecycle deletes the Node of
+  # a deleted instance and taints the Node of a stopped one.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["nodes/status"]
+    verbs: ["patch", "update"]
+  # service: reads Services, patches the dns-name annotation and the
+  # finalizer, and writes the load balancer's address to the status.
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["services/status"]
+    verbs: ["patch", "update"]
+  # Events on Services (ZoneWithoutLoadBalancerPart, LoadBalancerImmutable,
+  # SyncLoadBalancerFailed, ...) and on Nodes, in either events API.
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: origincloud-cloud-controller-manager
+subjects:
+  - kind: ServiceAccount
+    name: origincloud-cloud-controller-manager
+    namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: origincloud-cloud-controller-manager
+---
+# Leader election: the lease `cloud-controller-manager` in the cloud
+# controller manager's namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: origincloud-cloud-controller-manager-leader-election
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: origincloud-cloud-controller-manager-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: origincloud-cloud-controller-manager
+    namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: origincloud-cloud-controller-manager-leader-election
+---
+# The secure port's delegated authentication and authorization, as every
+# Kubernetes component's: reading the API server's client CA and checking a
+# scraper's token and permissions for /metrics.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: origincloud-cloud-controller-manager-authentication-reader
+subjects:
+  - kind: ServiceAccount
+    name: origincloud-cloud-controller-manager
+    namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: origincloud-cloud-controller-manager-auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: origincloud-cloud-controller-manager
+    namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator

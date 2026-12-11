@@ -1,14 +1,22 @@
 # Builds the cloud controller manager's image for linux/amd64 and
 # linux/arm64, each on a runner of its own architecture, and checks each one
-# by running it: the binary starts and knows the provider's flags.
+# by running it: the binary starts and knows the provider's flags, and a Go
+# program in the image makes a TLS call to the Origin Cloud API with the
+# image's trust store (hack/smoke-test-image.sh).
 #
-# Pull requests and pushes to main only build and check; nothing is pushed.
+# A version tag (v1.2.3, v1.2.3-rc.1) then publishes the multi-arch image to
+# ghcr.io/origincloudhq/cloud-provider-origincloud, tagged with the version,
+# checks the published image the same way, and creates the GitHub release
+# with the rendered install manifests. The tag must be the version deploy/
+# pins. Pull requests and pushes to main only build and check; they push
+# nothing.
 name: Image
 
 on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -16,7 +24,11 @@ permissions:
 
 concurrency:
   group: image-${{ github.ref }}
-  cancel-in-progress: true
+  # A release is never cancelled half-pushed.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  IMAGE: ghcr.io/origincloudhq/cloud-provider-origincloud
 
 jobs:
   build:
@@ -34,6 +46,31 @@ jobs:
       - name: Checkout
         uses: 'actions/checkout@v4'
 
+      # For the smoke test's TLS probe.
+      - name: Go
+        uses: 'actions/setup-go@v5'
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            version="${GITHUB_REF_NAME}"
+            if [[ ! "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "tag ${version} isn't a version (vMAJOR.MINOR.PATCH[-PRERELEASE])"; exit 1
+            fi
+            # The release's manifests must install the image it publishes.
+            if ! grep -qE "^\s+image: ${IMAGE}:${version}$" deploy/deployment.yaml; then
+              echo "deploy/deployment.yaml doesn't pin ${IMAGE}:${version}:"
+              grep -E '^\s+image:' deploy/deployment.yaml; exit 1
+            fi
+          else
+            version="v0.0.0-dev.${GITHUB_SHA::12}"
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
       - name: Buildx
         uses: 'docker/setup-buildx-action@v3'
 
@@ -42,7 +79,7 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
-          build-args: VERSION=v0.0.0-dev.${{ github.sha }}
+          build-args: VERSION=${{ steps.version.outputs.version }}
           load: true
           push: false
           tags: cloud-provider-origincloud:check
@@ -51,3 +88,96 @@ jobs:
 
       - name: Check the image
         run: hack/smoke-test-image.sh cloud-provider-origincloud:check
+
+  publish:
+    name: Publish
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: 'actions/checkout@v4'
+
+      - name: Go
+        uses: 'actions/setup-go@v5'
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # The Go build cross-compiles; QEMU runs the arm64 package install,
+      # and the arm64 image's check below.
+      - name: QEMU
+        uses: 'docker/setup-qemu-action@v3'
+
+      - name: Buildx
+        uses: 'docker/setup-buildx-action@v3'
+
+      - name: Log in to ghcr.io
+        uses: 'docker/login-action@v3'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: 'docker/build-push-action@v6'
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ github.ref_name }}
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
+          cache-from: |
+            type=gha,scope=linux/amd64
+            type=gha,scope=linux/arm64
+
+      - name: Check the manifest list
+        run: |
+          ref="${IMAGE}:${GITHUB_REF_NAME}"
+          docker buildx imagetools inspect "${ref}"
+          platforms="$(docker buildx imagetools inspect "${ref}" --format '{{json .Manifest}}' \
+            | jq -r '[.manifests[].platform | select(.os != "unknown") | "\(.os)/\(.architecture)"] | sort | join(",")')"
+          if [[ "${platforms}" != "linux/amd64,linux/arm64" ]]; then
+            echo "the manifest list holds ${platforms}, want linux/amd64,linux/arm64"; exit 1
+          fi
+
+      # The published image, not only the one built for the check: each
+      # platform pulled from the registry starts and makes a TLS call.
+      - name: Check the published image
+        run: |
+          ref="${IMAGE}:${GITHUB_REF_NAME}"
+          for platform in linux/amd64 linux/arm64; do
+            echo "--- ${platform}"
+            docker pull --quiet --platform "${platform}" "${ref}"
+            hack/smoke-test-image.sh "${ref}"
+          done
+
+  release:
+    name: GitHub release
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: 'actions/checkout@v4'
+
+      - name: Render the install manifests
+        run: kubectl kustomize deploy/ > origincloud-cloud-controller-manager.yaml
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then prerelease=(--prerelease); fi
+          gh release create "${GITHUB_REF_NAME}" \
+            --verify-tag \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            "${prerelease[@]}" \
+            --notes "Image: \`${IMAGE}:${GITHUB_REF_NAME}\` (linux/amd64, linux/arm64). Install: see the README's Install section; \`origincloud-cloud-controller-manager.yaml\` below is \`deploy/\` rendered, with \`CLUSTER_NAME\` still to set." \
+            origincloud-cloud-controller-manager.yaml

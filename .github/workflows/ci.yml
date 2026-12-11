@@ -1,6 +1,6 @@
 # Checks every pull request and every push to main: the code is formatted,
-# tidy, vetted and linted, the tests pass with the race detector, and the
-# credential check refuses every way a credential can get into manifests.
+# tidy, vetted and linted, and the tests pass with the race detector. The
+# install manifests are checked by the Manifests workflow.
 name: CI
 
 on:
@@ -49,23 +49,3 @@ jobs:
 
       - name: Build
         run: go build -o /dev/null ./cmd/origincloud-cloud-controller-manager
-
-  credentials:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: 'actions/checkout@v4'
-
-      - name: PyYAML
-        run: python3 -c 'import yaml' || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
-
-      # The install manifests check themselves with it once they exist;
-      # until then, the check is held to its test data.
-      - name: The credential check refuses credentials
-        run: |
-          if python3 hack/check_no_credentials.py hack/testdata/credentials.yaml 2>report.txt; then
-            echo "the check passed manifests full of credentials"; exit 1
-          fi
-          cat report.txt
-          # One report per way a credential can get in (7), and the total.
-          test "$(grep -c '' report.txt)" -eq 8
