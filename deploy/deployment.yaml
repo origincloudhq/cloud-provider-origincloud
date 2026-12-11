@@ -1,0 +1,129 @@
+# The cloud controller manager, with the provider `origincloud`. One
+# replica, which takes the leader-election lease before it starts its
+# controllers; a second one, during a rollout, waits for the lease.
+#
+# It runs the controllers the provider serves: cloud-node-controller
+# (provider ID, addresses, instance type, zone and region of new nodes),
+# cloud-node-lifecycle-controller (deleted and stopped instances) and
+# service-lb-controller (Services of type LoadBalancer). Routes aren't
+# offered.
+#
+# It authenticates as the service account of the instance the pod runs on,
+# through the instance's metadata service. The metadata service answers only
+# an instance's own address, so the pod uses the node's network
+# (hostNetwork): from a pod address it would get no answer.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: origincloud-cloud-controller-manager
+  labels:
+    app.kubernetes.io/name: origincloud-cloud-controller-manager
+    app.kubernetes.io/component: cloud-controller-manager
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: origincloud-cloud-controller-manager
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: origincloud-cloud-controller-manager
+        app.kubernetes.io/component: cloud-controller-manager
+    spec:
+      serviceAccountName: origincloud-cloud-controller-manager
+      priorityClassName: system-cluster-critical
+      hostNetwork: true
+      # The node's resolver, not the cluster's: the cloud controller manager
+      # must reach the API before any node is initialized, and so before the
+      # cluster's DNS can run.
+      dnsPolicy: Default
+      nodeSelector:
+        kubernetes.io/os: linux
+      # On a control-plane node where there is one, and on any node
+      # otherwise, such as a cluster whose control plane runs no pods.
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: Exists
+      tolerations:
+        # Every node is tainted until the cloud controller manager has
+        # initialized it, the node it runs on too.
+        - key: node.cloudprovider.kubernetes.io/uninitialized
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+          effect: NoSchedule
+        - key: CriticalAddonsOnly
+          operator: Exists
+        # Before the CNI is up, every node is NotReady; on the node's
+        # network, the cloud controller manager doesn't need it.
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cloud-controller-manager
+          image: ghcr.io/origincloudhq/cloud-provider-origincloud:v0.1.0
+          args:
+            - --cloud-provider=origincloud
+            - --cluster-name=$(CLUSTER_NAME)
+            - --controllers=cloud-node-controller,cloud-node-lifecycle-controller,service-lb-controller
+            - --configure-cloud-routes=false
+            - --leader-elect=true
+            - --leader-elect-resource-namespace=$(NAMESPACE)
+            - --v=2
+          env:
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # From the kustomization's configMapGenerator; no credential.
+            - name: CLUSTER_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: origincloud-cloud-controller-manager
+                  key: CLUSTER_NAME
+            - name: ORIGINCLOUD_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: origincloud-cloud-controller-manager
+                  key: ORIGINCLOUD_REGION
+          ports:
+            # Kubernetes' secure port for cloud controller managers, on the
+            # node, with a self-signed certificate kept in memory: /healthz
+            # needs no authentication, /metrics does.
+            - name: https
+              containerPort: 10258
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi

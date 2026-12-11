@@ -1,0 +1,85 @@
+# Manifests that hack/check_rbac.py must refuse: the cloud controller
+# manager's role lacks four of the permissions it needs. CI runs the check
+# on this file and expects each of them reported:
+#
+# - services: patch (the dns-name annotation);
+# - services/status: patch, update;
+# - events: create, patch;
+# - leases: granted only in another namespace than the Deployment's.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: origincloud-cloud-controller-manager
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels: {app: ccm}
+  template:
+    metadata:
+      labels: {app: ccm}
+    spec:
+      serviceAccountName: origincloud-cloud-controller-manager
+      containers:
+        - name: c
+          image: example.invalid/c:v1
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: origincloud-cloud-controller-manager
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ccm
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["*"]
+  - apiGroups: [""]
+    resources: ["nodes/status"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch", "update"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ccm
+subjects:
+  - kind: ServiceAccount
+    name: origincloud-cloud-controller-manager
+    namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ccm
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: leases
+  namespace: default
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: leases
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: origincloud-cloud-controller-manager
+    namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: leases

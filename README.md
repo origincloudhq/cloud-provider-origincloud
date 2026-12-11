@@ -22,12 +22,170 @@ other `k8s.io/*` modules at `v0.37.4`).
 | Node lifecycle: deleted instances, stopped instances | Done |
 | Load balancers (`Service type=LoadBalancer`) on network load balancers | Done |
 | `loadBalancerSourceRanges`, node security groups kept in sync | Planned |
-| Container image release, install manifests | Planned |
+| Container image release, install manifests | Done |
 | Routes, zones, clusters | Not offered |
 
 Routes are not offered: pod networking is an overlay CNI's. `Zones` and
 `Clusters` are not offered either; `InstancesV2` answers each node's zone
 and region.
+
+## Install
+
+`deploy/` installs the cloud controller manager on a Kubernetes cluster
+whose nodes are Origin Cloud instances, as plain YAML with a
+`kustomization.yaml`. That includes a cluster you run yourself, with k3s or
+kubeadm:
+
+| Object | What it is |
+|---|---|
+| `Deployment` `origincloud-cloud-controller-manager` | One replica with leader election. It tolerates the `node.cloudprovider.kubernetes.io/uninitialized` taint, which every node carries until the cloud controller manager initializes it, and the control-plane taints. It prefers a control-plane node. |
+| `ConfigMap` `origincloud-cloud-controller-manager` | `CLUSTER_NAME`, which becomes `--cluster-name`, and `ORIGINCLOUD_REGION`, generated from the kustomization |
+| RBAC | A `ClusterRole` with upstream's `system:cloud-controller-manager` permissions for the controllers it runs; a `Role` for its leader-election lease; the bindings every Kubernetes component's secure port needs |
+
+Everything goes to `kube-system`, and stays there: the secure port reads the
+API server's client CA through the role `extension-apiserver-authentication-reader`,
+which exists only in `kube-system`. The image is pinned to a release of
+this repository.
+
+The cloud controller manager runs the controllers `cloud-node-controller`,
+`cloud-node-lifecycle-controller` and `service-lb-controller`, with
+`--cloud-provider=origincloud`. Like the CSI driver's controller, it uses
+the node's network (`hostNetwork`), because the metadata service it gets its
+credentials from answers only an instance's own address. It uses the node's
+DNS resolver, because the cluster's DNS can't run before the cloud
+controller manager has initialized a node. Its secure port is `10258` on
+the node, with `/healthz` for the liveness probe.
+
+### Prerequisites
+
+- **The nodes' service account.** The cloud controller manager
+  authenticates as the service account of the instance it runs on (see
+  [Credentials](#credentials)). Bind `roles/compute.cloud-controller` on the
+  cluster's project to the service account of every instance it may run on:
+  the control-plane nodes, or every node if the control plane runs no pods.
+  The manifests hold no credential and no `Secret`, and CI fails if one
+  appears.
+- **Kubelets with `--cloud-provider=external`**, on every node. A kubelet
+  started this way registers its `Node` with the taint
+  `node.cloudprovider.kubernetes.io/uninitialized`, and the cloud
+  controller manager sets the node's provider ID, addresses, instance type,
+  zone and region, then removes the taint. Kubernetes' cloud node
+  controller initializes only nodes that carry the taint, so set the flag before a node
+  registers. Pods other than the cloud controller manager and the
+  DaemonSets that tolerate everything wait for it.
+- **Optional: the kubelet's `--provider-id`.** Without it, the cloud
+  controller manager finds a node's instance by the private address in the
+  node's name, or its `InternalIP` (see [How it works](#how-it-works)). With
+  it, the instance is named, and nothing needs to match. The metadata
+  service answers the instance's full name, and the provider ID is its
+  relative name after `origincloud://`:
+
+  ```sh
+  name="$(curl -fsS http://169.254.169.254/origin/v1/instance | jq -r .name)"
+  provider_id="origincloud://${name#//compute.origincloudapis.eu/}"
+  # origincloud://projects/my-project/zones/eu-central1-az1/instances/i-0a1b2c3d
+  ```
+
+  and the kubelet then runs with `--provider-id="${provider_id}"`.
+- **kubeadm** sets the kubelet's flag through `nodeRegistration`, in the
+  `InitConfiguration` and every `JoinConfiguration`:
+
+  ```yaml
+  nodeRegistration:
+    kubeletExtraArgs:
+      - name: cloud-provider
+        value: external
+  ```
+
+### k3s
+
+k3s brings its own cloud controller manager, which must be off, and the
+kubelets need the flag. On every server:
+
+```sh
+k3s server \
+  --disable-cloud-controller \
+  --disable=servicelb \
+  --kubelet-arg=cloud-provider=external
+```
+
+and on every agent:
+
+```sh
+k3s agent --kubelet-arg=cloud-provider=external
+```
+
+Add `--kubelet-arg=provider-id=...` to either, as above, to name each node's
+instance. `--disable=servicelb` turns off k3s's own load balancer, which
+would otherwise answer Services of type `LoadBalancer` too. The same flags
+can go in `/etc/rancher/k3s/config.yaml` (`disable-cloud-controller: true`,
+`disable: [servicelb]`, `kubelet-arg: [cloud-provider=external]`).
+
+### Install with kustomize
+
+The cloud controller manager needs the cluster's name, which tags
+everything it creates and so must differ between two clusters in one
+project (see [Tags](#tags)). Set it in an overlay, a directory with this
+`kustomization.yaml`:
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - https://github.com/origincloudhq/cloud-provider-origincloud/deploy?ref=v0.1.0
+configMapGenerator:
+  - name: origincloud-cloud-controller-manager
+    namespace: kube-system
+    behavior: merge
+    literals:
+      - CLUSTER_NAME=my-cluster
+      # Optional: the region whose API to call. Empty, the regionless one.
+      # - ORIGINCLOUD_REGION=eu-central1
+```
+
+```sh
+kubectl apply -k ./my-overlay
+kubectl -n kube-system rollout status deployment/origincloud-cloud-controller-manager
+kubectl get nodes -o custom-columns='NAME:.metadata.name,PROVIDER-ID:.spec.providerID,ZONE:.metadata.labels.topology\.kubernetes\.io/zone'
+```
+
+Without the name, the cloud controller manager exits with `--cluster-name
+must not be empty`. An overlay is also where to name the project
+(`--project`, by a patch to the args) if the instances it runs on are in
+another project than the nodes, or to change tolerations or resources.
+
+Each release also carries `deploy/` rendered as one file,
+`origincloud-cloud-controller-manager.yaml`, for a cluster without
+kustomize; set `CLUSTER_NAME` in its `ConfigMap` before applying it.
+
+### Check the manifests
+
+```sh
+hack/check-manifests.sh
+```
+
+renders `deploy/` and checks it as the `Manifests` workflow does: every
+object against the Kubernetes schemas with
+[kubeconform](https://github.com/yannh/kubeconform), no `Secret` and no
+credential in any object (`hack/check_no_credentials.py`), every
+Kubernetes permission the controllers need granted to the cloud controller
+manager's service account (`hack/check_rbac.py`), the provider, the
+cluster name's source, one replica with leader election, and every image
+pinned. It needs `kubectl`, `kubeconform` and Python with PyYAML.
+
+## Image
+
+The cloud controller manager ships as one multi-arch image (`linux/amd64`,
+`linux/arm64`):
+
+```
+ghcr.io/origincloudhq/cloud-provider-origincloud:<version>
+```
+
+such as `ghcr.io/origincloudhq/cloud-provider-origincloud:v0.1.0`. There is
+no `latest` tag: pin a version. The image holds the static binary as its
+entrypoint, on a Debian slim base with the CA certificates for the TLS
+calls to the Origin Cloud APIs, and runs as user `65532`.
 
 ## How it works
 
@@ -191,6 +349,8 @@ aren't supported either.
 
 Beside what Kubernetes' cloud controller manager needs anyway, the provider
 patches Services (the `dns-name` annotation) and creates events on them.
+`deploy/rbac.yaml` grants both, and `hack/check_rbac.py` fails when either
+is missing.
 
 ### Errors
 
@@ -254,11 +414,43 @@ docker build --build-arg VERSION=v0.0.0-dev -t cloud-provider-origincloud:dev .
 hack/smoke-test-image.sh cloud-provider-origincloud:dev
 ```
 
+The smoke test runs the image: it starts and lists the provider's flags,
+runs as a user other than root, and a Go program in it,
+`hack/tlsprobe`, makes a TLS call to the compute API
+(`https://compute.origincloudapis.eu/`, or the URL given as the second
+argument) with the image's trust store, as the cloud controller manager
+does. The same call with the trust store hidden must fail on the
+certificate, so the check can't pass by accident. It needs Docker, Go and
+the network.
+
 `hack/check_no_credentials.py` fails when rendered manifests carry a
 credential: a `Secret`, an env var or `ConfigMap` key named like one, or a
-Secret read through the environment or a volume. CI holds it to
-`hack/testdata/credentials.yaml`; the install manifests will be checked with
-it once they exist.
+Secret read through the environment or a volume. `hack/check_rbac.py` fails
+when the cloud controller manager's service account lacks a permission its
+controllers need. The `Manifests` workflow holds each to its test data in
+`hack/testdata/`, then runs `hack/check-manifests.sh`.
+
+## Release
+
+A maintainer releases by pushing a version tag, `vMAJOR.MINOR.PATCH` (or
+with a pre-release suffix, `-rc.1`), on a commit of `main` whose
+`deploy/deployment.yaml` pins that version:
+
+1. Change the image in `deploy/deployment.yaml` and the `ref` in this
+   README's install example to the new version, and merge that.
+2. Tag the merge commit and push the tag:
+
+   ```sh
+   git tag v0.1.0 && git push origin v0.1.0
+   ```
+
+The `Image` workflow then builds and checks the image on both
+architectures, publishes it to `ghcr.io/origincloudhq/cloud-provider-origincloud`,
+checks the published image of each platform with the smoke test, and
+creates the GitHub release, with generated notes and `deploy/` rendered as
+`origincloud-cloud-controller-manager.yaml`. A tag that doesn't match
+`deploy/` fails before anything is pushed. A tag with a suffix makes a
+pre-release.
 
 ## License
 
