@@ -3,7 +3,8 @@
 // part, cloudprovider.InstancesV2: every node gets its provider ID,
 // addresses, instance type, zone and region from the platform, the Node of
 // a deleted instance is deleted, and the Node of a stopped one is marked as
-// shut down.
+// shut down. And it implements cloudprovider.LoadBalancer: a Service of
+// type LoadBalancer gets a network load balancer.
 //
 // It calls the platform's public REST API only, through the interfaces of
 // package cloud.
@@ -27,6 +28,13 @@ type Config struct {
 	Cloud cloud.Cloud
 	// Project is the project whose instances are the cluster's nodes.
 	Project string
+	// ClusterName is the cluster's name, `--cluster-name`, which every
+	// resource the provider creates is tagged with. It must be a valid tag
+	// value.
+	ClusterName string
+	// Services tells a Service's owner what the provider did with it; when
+	// nil, Initialize sets it up with the cluster's API.
+	Services Services
 	// ZoneCacheTTL is how long the zone catalog is kept before it is read
 	// again; DefaultZoneCacheTTL when 0.
 	ZoneCacheTTL time.Duration
@@ -39,35 +47,49 @@ const DefaultZoneCacheTTL = time.Hour
 
 // Provider is the Origin Cloud provider.
 type Provider struct {
-	cloud   cloud.Cloud
-	project string
-	zones   *zoneCache
+	cloud       cloud.Cloud
+	project     string
+	clusterName string
+	zones       *zoneCache
+	services    Services
 }
 
 var _ cloudprovider.Interface = (*Provider)(nil)
 var _ cloudprovider.InstancesV2 = (*Provider)(nil)
+var _ cloudprovider.LoadBalancer = (*Provider)(nil)
 
 // New returns the provider for cfg.
 func New(cfg Config) (*Provider, error) {
 	if !validID(cfg.Project) {
 		return nil, fmt.Errorf("the project must be a project id, got %q", cfg.Project)
 	}
+	if err := ValidClusterName(cfg.ClusterName); err != nil {
+		return nil, err
+	}
 	ttl := cfg.ZoneCacheTTL
 	if ttl == 0 {
 		ttl = DefaultZoneCacheTTL
 	}
 	return &Provider{
-		cloud:   cfg.Cloud,
-		project: cfg.Project,
-		zones:   &zoneCache{api: cfg.Cloud.Zones, ttl: ttl},
+		cloud:       cfg.Cloud,
+		project:     cfg.Project,
+		clusterName: cfg.ClusterName,
+		zones:       &zoneCache{api: cfg.Cloud.Zones, ttl: ttl},
+		services:    cfg.Services,
 	}, nil
 }
 
-// Initialize starts nothing: the node part needs no controller of its own.
-func (p *Provider) Initialize(cloudprovider.ControllerClientBuilder, <-chan struct{}) {}
+// Initialize starts no controller of its own. Unless the Config named
+// Services, it sets them up with the cluster's API: the load balancer part
+// records events on Services and sets their annotations.
+func (p *Provider) Initialize(clientBuilder cloudprovider.ControllerClientBuilder, stop <-chan struct{}) {
+	if p.services == nil {
+		p.services = newKubeServices(clientBuilder.ClientOrDie(ProviderName+"-cloud-provider"), stop)
+	}
+}
 
-// LoadBalancer is not offered yet.
-func (p *Provider) LoadBalancer() (cloudprovider.LoadBalancer, bool) { return nil, false }
+// LoadBalancer is the provider itself.
+func (p *Provider) LoadBalancer() (cloudprovider.LoadBalancer, bool) { return p, true }
 
 // Instances is not offered: InstancesV2 is.
 func (p *Provider) Instances() (cloudprovider.Instances, bool) { return nil, false }
@@ -87,6 +109,7 @@ func (p *Provider) Routes() (cloudprovider.Routes, bool) { return nil, false }
 // ProviderName returns `origincloud`.
 func (p *Provider) ProviderName() string { return ProviderName }
 
-// HasClusterID returns true: the node part tags nothing, so it needs no
-// cluster ID.
-func (p *Provider) HasClusterID() bool { return true }
+// HasClusterID reports whether the provider has the cluster's name, which
+// tags what the load balancer part creates. New refuses an invalid one, so
+// it is false only for a zero Provider.
+func (p *Provider) HasClusterID() bool { return ValidClusterName(p.clusterName) == nil }

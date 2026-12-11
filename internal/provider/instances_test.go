@@ -17,6 +17,7 @@ import (
 
 const (
 	project = "my-project"
+	cluster = "prod-eu"
 	az1     = "eu-central1-az1"
 	az2     = "eu-central1-az2"
 )
@@ -24,7 +25,7 @@ const (
 func newProvider(t *testing.T) (*Provider, *fake.Cloud) {
 	t.Helper()
 	f := fake.New()
-	p, err := New(Config{Cloud: f.Cloud(), Project: project})
+	p, err := New(Config{Cloud: f.Cloud(), Project: project, ClusterName: cluster, Services: &services{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -420,9 +421,6 @@ func TestZoneCatalogIsCached(t *testing.T) {
 
 func TestInterfacesTheProviderDoesNotOffer(t *testing.T) {
 	p, _ := newProvider(t)
-	if _, ok := p.LoadBalancer(); ok {
-		t.Error("LoadBalancer is offered")
-	}
 	if _, ok := p.Routes(); ok {
 		t.Error("Routes is offered")
 	}

@@ -40,6 +40,9 @@ var version = "dev"
 type settings struct {
 	project string
 	region  string
+	// clusterName is Kubernetes' --cluster-name, which tags what the
+	// provider creates; cloudInitializer takes it from the shared config.
+	clusterName string
 }
 
 func main() {
@@ -63,7 +66,8 @@ func newCommand(s *settings, stop <-chan struct{}) (*cobra.Command, error) {
 	cloudprovider.RegisterCloudProvider(provider.ProviderName, func(config io.Reader) (cloudprovider.Interface, error) {
 		return newProvider(context.Background(), s, config)
 	})
-	command := app.NewCloudControllerManagerCommand(ccmOptions, cloudInitializer, app.DefaultInitFuncConstructors, names.CCMControllerAliases(), fss, stop)
+	initializer := func(c *config.CompletedConfig) cloudprovider.Interface { return cloudInitializer(c, s) }
+	command := app.NewCloudControllerManagerCommand(ccmOptions, initializer, app.DefaultInitFuncConstructors, names.CCMControllerAliases(), fss, stop)
 	command.Use = "origincloud-cloud-controller-manager"
 	return command, nil
 }
@@ -73,10 +77,17 @@ func addFlags(fs *pflag.FlagSet, s *settings) {
 	fs.StringVar(&s.region, "region", os.Getenv("ORIGINCLOUD_REGION"), "the region whose API to call (default $ORIGINCLOUD_REGION; empty, the regionless one)")
 }
 
-func cloudInitializer(c *config.CompletedConfig) cloudprovider.Interface {
+// cloudInitializer initializes the provider. It refuses to start with a
+// --cluster-name that can't be a tag value: the load balancer part tags
+// everything it creates with it, and finds it by it.
+func cloudInitializer(c *config.CompletedConfig, s *settings) cloudprovider.Interface {
 	shared := c.ComponentConfig.KubeCloudShared.CloudProvider
 	if shared.Name != provider.ProviderName {
 		klog.Fatalf("--cloud-provider must be %s, got %q", provider.ProviderName, shared.Name)
+	}
+	s.clusterName = c.ComponentConfig.KubeCloudShared.ClusterName
+	if err := provider.ValidClusterName(s.clusterName); err != nil {
+		klog.Fatalf("%v", err)
 	}
 	cloud, err := cloudprovider.InitCloudProvider(shared.Name, shared.CloudConfigFile)
 	if err != nil {
@@ -106,11 +117,11 @@ func newProvider(ctx context.Context, s *settings, cloudConfig io.Reader) (cloud
 	if err != nil {
 		return nil, err
 	}
-	p, err := provider.New(provider.Config{Cloud: cloud.New(client), Project: project})
+	p, err := provider.New(provider.Config{Cloud: cloud.New(client), Project: project, ClusterName: s.clusterName})
 	if err != nil {
 		return nil, err
 	}
-	klog.InfoS("Origin Cloud provider ready", "version", version, "project", project, "region", s.region)
+	klog.InfoS("Origin Cloud provider ready", "version", version, "project", project, "region", s.region, "cluster", s.clusterName)
 	return p, nil
 }
 

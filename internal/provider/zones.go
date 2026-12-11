@@ -54,6 +54,26 @@ func (z *zoneCache) computeZones(ctx context.Context) ([]string, error) {
 	return slices.Clone(z.compute), nil
 }
 
+// computeRegions returns the ids of the regions that have a zone that
+// holds compute instances, sorted.
+func (z *zoneCache) computeRegions(ctx context.Context) ([]string, error) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	if !z.fresh() {
+		if err := z.load(ctx); err != nil {
+			return nil, err
+		}
+	}
+	var regions []string
+	for _, zone := range z.compute {
+		if r := z.regions[zone]; !slices.Contains(regions, r) {
+			regions = append(regions, r)
+		}
+	}
+	slices.Sort(regions)
+	return regions, nil
+}
+
 func (z *zoneCache) fresh() bool { return !z.read.IsZero() && time.Since(z.read) < z.ttl }
 
 func (z *zoneCache) load(ctx context.Context) error {
