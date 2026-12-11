@@ -1,0 +1,53 @@
+# Builds the cloud controller manager's image for linux/amd64 and
+# linux/arm64, each on a runner of its own architecture, and checks each one
+# by running it: the binary starts and knows the provider's flags.
+#
+# Pull requests and pushes to main only build and check; nothing is pushed.
+name: Image
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: 'actions/checkout@v4'
+
+      - name: Buildx
+        uses: 'docker/setup-buildx-action@v3'
+
+      - name: Build
+        uses: 'docker/build-push-action@v6'
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: VERSION=v0.0.0-dev.${{ github.sha }}
+          load: true
+          push: false
+          tags: cloud-provider-origincloud:check
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,scope=${{ matrix.platform }},mode=max
+
+      - name: Check the image
+        run: hack/smoke-test-image.sh cloud-provider-origincloud:check

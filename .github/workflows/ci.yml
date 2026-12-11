@@ -1,0 +1,71 @@
+# Checks every pull request and every push to main: the code is formatted,
+# tidy, vetted and linted, the tests pass with the race detector, and the
+# credential check refuses every way a credential can get into manifests.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: 'actions/checkout@v4'
+
+      - name: Go
+        uses: 'actions/setup-go@v5'
+        with:
+          go-version-file: go.mod
+
+      - name: Formatting and modules
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [[ -n "${unformatted}" ]]; then
+            echo "not gofmt-formatted:"; echo "${unformatted}"; exit 1
+          fi
+          go mod tidy -diff
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Lint
+        uses: 'golangci/golangci-lint-action@v8'
+        with:
+          version: v2.15.0
+
+      - name: Tests
+        run: go test -race ./...
+
+      - name: Build
+        run: go build -o /dev/null ./cmd/origincloud-cloud-controller-manager
+
+  credentials:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: 'actions/checkout@v4'
+
+      - name: PyYAML
+        run: python3 -c 'import yaml' || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
+
+      # The install manifests check themselves with it once they exist;
+      # until then, the check is held to its test data.
+      - name: The credential check refuses credentials
+        run: |
+          if python3 hack/check_no_credentials.py hack/testdata/credentials.yaml 2>report.txt; then
+            echo "the check passed manifests full of credentials"; exit 1
+          fi
+          cat report.txt
+          # One report per way a credential can get in (7), and the total.
+          test "$(grep -c '' report.txt)" -eq 8
