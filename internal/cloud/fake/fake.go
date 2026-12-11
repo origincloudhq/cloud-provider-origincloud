@@ -1,8 +1,12 @@
 // Package fake is an in-memory stand-in for the Origin Cloud API the cloud
 // controller manager calls, for unit tests. It keeps the API's observable
 // behavior the provider relies on: instances and floating IPs are listed by
-// zone, a missing resource is NOT_FOUND, a list's parent is checked, and
-// errors carry the platform's reasons.
+// zone, load balancers and target groups by region, a missing resource is
+// NOT_FOUND, a list's parent is checked, and errors carry the platform's
+// reasons. A change takes effect only once its operation is waited on, and
+// a request id is remembered as the API remembers it: a repeat returns the
+// first request's result, even when that resource is gone since, and the
+// same id with another request is CONFLICT.
 package fake
 
 import (
@@ -23,15 +27,40 @@ import (
 
 // Cloud is the fake API. The zero value is not usable; call New.
 type Cloud struct {
-	mu          sync.Mutex
-	zones       []*locationv1beta1.Zone
-	instances   map[string]*computev1beta1.Instance
-	floatingIPs map[string]*networkv1beta1.FloatingIp
+	mu            sync.Mutex
+	zones         []*locationv1beta1.Zone
+	instances     map[string]*computev1beta1.Instance
+	floatingIPs   map[string]*networkv1beta1.FloatingIp
+	subnets       map[string]*networkv1beta1.Subnet
+	nics          map[string]*networkv1beta1.NetworkInterface
+	loadBalancers map[string]*networkv1beta1.NetworkLoadBalancer
+	listeners     map[string]*networkv1beta1.Listener
+	targetGroups  map[string]*networkv1beta1.TargetGroup
+	requests      map[string]*request
+	ids           int
 
-	// Fail, when set, is asked before every call, by its kind
-	// ("GetInstance", "ListInstances", "ListFloatingIps", "ListZones");
-	// a non-nil error refuses the call.
+	// Fail, when set, is asked before every call, by its kind, the
+	// method's name without its package ("GetInstance", "ListInstances",
+	// "CreateNetworkLoadBalancer", ...); a non-nil error refuses the call.
+	// Waiting on an operation asks it too, as "Wait" and the method's
+	// name ("WaitCreateListener"), after the change took effect: a
+	// non-nil error then stands for an answer that got lost.
 	Fail func(kind string) error
+
+	// Requests are the changes asked for, in order, with their request
+	// ids; a repeat is listed again.
+	Requests []Request
+
+	// HideFromLists, when set, is asked for every resource a list would
+	// answer, by name; true leaves it out, as a list that lags behind a
+	// change does.
+	HideFromLists func(name string) bool
+
+	// Provisioning makes new network load balancers PROVISIONING; else
+	// they are ACTIVE at once.
+	Provisioning bool
+
+	ops []interface{ waited() bool }
 
 	// Calls counts the calls, by kind.
 	Calls map[string]int
@@ -46,15 +75,30 @@ func New() *Cloud {
 			{Name: "zones/eu-central1-az2", Region: "//location.origincloudapis.eu/regions/eu-central1", Services: []string{"compute", "network", "pvs"}},
 			{Name: "zones/eu-north1-az1", Region: "//location.origincloudapis.eu/regions/eu-north1"},
 		},
-		instances:   map[string]*computev1beta1.Instance{},
-		floatingIPs: map[string]*networkv1beta1.FloatingIp{},
-		Calls:       map[string]int{},
+		instances:     map[string]*computev1beta1.Instance{},
+		floatingIPs:   map[string]*networkv1beta1.FloatingIp{},
+		subnets:       map[string]*networkv1beta1.Subnet{},
+		nics:          map[string]*networkv1beta1.NetworkInterface{},
+		loadBalancers: map[string]*networkv1beta1.NetworkLoadBalancer{},
+		listeners:     map[string]*networkv1beta1.Listener{},
+		targetGroups:  map[string]*networkv1beta1.TargetGroup{},
+		requests:      map[string]*request{},
+		Calls:         map[string]int{},
 	}
 }
 
 // Cloud returns the fake as the provider's cloud.Cloud.
 func (c *Cloud) Cloud() cloud.Cloud {
-	return cloud.Cloud{Instances: instances{c}, FloatingIPs: floatingIPs{c}, Zones: zones{c}}
+	return cloud.Cloud{
+		Instances:         instances{c},
+		FloatingIPs:       floatingIPs{c},
+		LoadBalancers:     loadBalancers{c},
+		Listeners:         listeners{c},
+		TargetGroups:      targetGroups{c},
+		Subnets:           subnets{c},
+		NetworkInterfaces: nics{c},
+		Zones:             zones{c},
+	}
 }
 
 // PutInstance stores i as it is, replacing any instance of its name,
@@ -63,6 +107,16 @@ func (c *Cloud) PutInstance(i *computev1beta1.Instance) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.instances[i.GetName()] = proto.Clone(i).(*computev1beta1.Instance)
+}
+
+// Instance returns the instance of name as the fake holds it, or nil.
+func (c *Cloud) Instance(name string) *computev1beta1.Instance {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if i, ok := c.instances[name]; ok {
+		return proto.Clone(i).(*computev1beta1.Instance)
+	}
+	return nil
 }
 
 // DeleteInstance removes an instance: from now on it is NOT_FOUND.
@@ -83,6 +137,10 @@ func (c *Cloud) PutFloatingIP(f *networkv1beta1.FloatingIp) {
 // APIError returns the error the API answers with reason.
 func APIError(reason, format string, args ...any) error {
 	return &core.Error{Reason: reason, Status: reason, Message: fmt.Sprintf(format, args...)}
+}
+
+func (c *Cloud) hidden(name string) bool {
+	return c.HideFromLists != nil && c.HideFromLists(name)
 }
 
 func (c *Cloud) call(kind string) error {
@@ -111,7 +169,7 @@ func (i instances) GetInstance(_ context.Context, req *computev1beta1.GetInstanc
 	if err := i.c.call("GetInstance"); err != nil {
 		return nil, err
 	}
-	inst, ok := i.c.instances[req.GetName()]
+	inst, ok := i.c.instances[relative(req.GetName())]
 	if !ok {
 		return nil, APIError("NOT_FOUND", "instance %s not found", req.GetName())
 	}
@@ -127,7 +185,7 @@ func (i instances) AllInstances(_ context.Context, req *computev1beta1.ListInsta
 			var prefix string
 			if prefix, err = zoneParent(req.GetParent()); err == nil {
 				for name, inst := range i.c.instances {
-					if strings.HasPrefix(name, prefix+"instances/") {
+					if strings.HasPrefix(name, prefix+"instances/") && !i.c.hidden(name) {
 						found = append(found, proto.Clone(inst).(*computev1beta1.Instance))
 					}
 				}
@@ -158,7 +216,7 @@ func (f floatingIPs) AllFloatingIps(_ context.Context, req *networkv1beta1.ListF
 			var prefix string
 			if prefix, err = zoneParent(req.GetParent()); err == nil {
 				for name, ip := range f.c.floatingIPs {
-					if strings.HasPrefix(name, prefix+"floatingIps/") {
+					if strings.HasPrefix(name, prefix+"floatingIps/") && !f.c.hidden(name) {
 						found = append(found, proto.Clone(ip).(*networkv1beta1.FloatingIp))
 					}
 				}

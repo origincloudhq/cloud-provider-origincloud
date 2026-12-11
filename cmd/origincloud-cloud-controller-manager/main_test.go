@@ -126,14 +126,14 @@ func TestProjectComesFromTheMetadataService(t *testing.T) {
 func TestTheProjectFlagOverridesTheMetadataService(t *testing.T) {
 	// No metadata service answers: --project needs none.
 	t.Setenv("ORIGINCLOUD_METADATA_ENDPOINT", "http://127.0.0.1:1")
-	p, err := newProvider(context.Background(), &settings{project: "flag-project"}, nil)
+	p, err := newProvider(context.Background(), &settings{project: "flag-project", clusterName: "kubernetes"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if p.ProviderName() != "origincloud" {
 		t.Fatalf("ProviderName = %q", p.ProviderName())
 	}
-	if _, err := newProvider(context.Background(), &settings{}, nil); err == nil || !strings.Contains(err.Error(), "--project") {
+	if _, err := newProvider(context.Background(), &settings{clusterName: "kubernetes"}, nil); err == nil || !strings.Contains(err.Error(), "--project") {
 		t.Fatalf("without --project and a metadata service: %v, want an error naming --project", err)
 	}
 }
