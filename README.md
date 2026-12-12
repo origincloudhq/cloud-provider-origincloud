@@ -106,20 +106,29 @@ kubelets need the flag. On every server:
 k3s server \
   --disable-cloud-controller \
   --disable=servicelb \
-  --kubelet-arg=cloud-provider=external
+  --kubelet-arg=cloud-provider=external \
+  --kube-proxy-arg=healthz-bind-address=0.0.0.0
 ```
 
 and on every agent:
 
 ```sh
-k3s agent --kubelet-arg=cloud-provider=external
+k3s agent \
+  --kubelet-arg=cloud-provider=external \
+  --kube-proxy-arg=healthz-bind-address=0.0.0.0
 ```
 
 Add `--kubelet-arg=provider-id=...` to either, as above, to name each node's
 instance. `--disable=servicelb` turns off k3s's own load balancer, which
-would otherwise answer Services of type `LoadBalancer` too. The same flags
-can go in `/etc/rancher/k3s/config.yaml` (`disable-cloud-controller: true`,
-`disable: [servicelb]`, `kubelet-arg: [cloud-provider=external]`).
+would otherwise answer Services of type `LoadBalancer` too. k3s binds
+kube-proxy's health endpoint to `127.0.0.1` only, and the load balancer's
+health check of a UDP port calls it on the node's address, port 10256 (see
+[Load balancers](#load-balancers)): without
+`--kube-proxy-arg=healthz-bind-address=0.0.0.0`, every node of a UDP
+Service with `externalTrafficPolicy: Cluster` stays unhealthy. The same
+flags can go in `/etc/rancher/k3s/config.yaml` (`disable-cloud-controller:
+true`, `disable: [servicelb]`, `kubelet-arg: [cloud-provider=external]`,
+`kube-proxy-arg: [healthz-bind-address=0.0.0.0]`).
 
 ### Install with kustomize
 
@@ -272,6 +281,12 @@ provider whenever the Service or the set of nodes changes.
   | `externalTrafficPolicy: Local` | HTTP `GET /healthz` on the Service's `healthCheckNodePort` |
   | `externalTrafficPolicy: Cluster`, TCP port | TCP on the NodePort |
   | `externalTrafficPolicy: Cluster`, UDP port | HTTP `GET /healthz` on port 10256, kube-proxy's health endpoint |
+
+  A UDP NodePort can't be checked over TCP, so a UDP port with
+  `externalTrafficPolicy: Cluster` relies on kube-proxy: it must listen on
+  port 10256 on the node's address, not only on `127.0.0.1`. kubeadm's
+  kube-proxy binds `0.0.0.0:10256` by default; k3s needs
+  `--kube-proxy-arg=healthz-bind-address=0.0.0.0` (see [k3s](#k3s)).
 
 - **Status**: `status.loadBalancer.ingress` lists an `ip` per zonal part, its
   address, by zone, once the load balancer serves. While it is
