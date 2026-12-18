@@ -23,31 +23,44 @@ import (
 // credential by its name.
 var credentialName = regexp.MustCompile(`(?i)TOKEN|SECRET|PASSW(OR)?D|CREDENTIAL|IMPERSONATE|KEY`)
 
-// The provider's own flags are --project and --region, and none of them
-// takes a credential. The rest of the command's flags are Kubernetes' own,
-// which reach the Kubernetes API, never Origin Cloud's.
+// None of the provider's own flags takes a credential's value: --credentials
+// picks a source, and --federated-token-file names a file. The rest of the
+// command's flags are Kubernetes' own, which reach the Kubernetes API, never
+// Origin Cloud's.
 func TestTheProviderTakesNoCredentialFlag(t *testing.T) {
 	fss := cliflag.NamedFlagSets{}
 	addFlags(fss.FlagSet("origincloud"), &settings{})
 	var names []string
 	fss.FlagSet("origincloud").VisitAll(func(f *pflag.Flag) {
 		names = append(names, f.Name)
+		if f.Name == "credentials" || f.Name == "federated-token-file" || f.Name == "project" {
+			return
+		}
 		if credentialName.MatchString(f.Name) || credentialName.MatchString(f.Usage) {
 			t.Errorf("flag --%s looks like it takes a credential: %s", f.Name, f.Usage)
 		}
 	})
-	if strings.Join(names, ",") != "project,region" {
-		t.Errorf("the provider's flags are %v, want project and region: a new one needs this test's review", names)
+	if got := strings.Join(names, ","); got != "credentials,federated-token-file,project,region" {
+		t.Errorf("the provider's flags are %v: a new one needs this test's review", names)
 	}
 
 	command, err := newCommand(&settings{}, make(chan struct{}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"project", "region", "cloud-provider", "cloud-config"} {
+	for _, name := range []string{"project", "region", "credentials", "federated-token-file", "cloud-provider", "cloud-config"} {
 		if command.Flags().Lookup(name) == nil {
 			t.Errorf("the command has no --%s", name)
 		}
+	}
+}
+
+func TestTheCredentialFlagsDefaults(t *testing.T) {
+	t.Setenv("ORIGINCLOUD_OIDC_TOKEN_FILE", "/var/run/token")
+	s := &settings{}
+	addFlags(pflag.NewFlagSet("origincloud", pflag.ContinueOnError), s)
+	if s.credentials != "metadata" || s.tokenFile != "/var/run/token" {
+		t.Fatalf("--credentials=%q --federated-token-file=%q", s.credentials, s.tokenFile)
 	}
 }
 
@@ -101,7 +114,11 @@ func TestTheClientAuthenticatesOnlyThroughTheMetadataService(t *testing.T) {
 	}))
 	t.Cleanup(api.Close)
 
-	client, err := newClient(context.Background(), "", core.WithEndpoint(api.URL), core.WithHTTPClient(api.Client()))
+	credentials, err := credentialsFor(&settings{credentials: credentialsMetadata})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := newClient(context.Background(), "", credentials, core.WithEndpoint(api.URL), core.WithHTTPClient(api.Client()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,14 +143,14 @@ func TestProjectComesFromTheMetadataService(t *testing.T) {
 func TestTheProjectFlagOverridesTheMetadataService(t *testing.T) {
 	// No metadata service answers: --project needs none.
 	t.Setenv("ORIGINCLOUD_METADATA_ENDPOINT", "http://127.0.0.1:1")
-	p, err := newProvider(context.Background(), &settings{project: "flag-project", clusterName: "kubernetes"}, nil)
+	p, err := newProvider(context.Background(), &settings{credentials: credentialsMetadata, project: "flag-project", clusterName: "kubernetes"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if p.ProviderName() != "origincloud" {
 		t.Fatalf("ProviderName = %q", p.ProviderName())
 	}
-	if _, err := newProvider(context.Background(), &settings{clusterName: "kubernetes"}, nil); err == nil || !strings.Contains(err.Error(), "--project") {
+	if _, err := newProvider(context.Background(), &settings{credentials: credentialsMetadata, clusterName: "kubernetes"}, nil); err == nil || !strings.Contains(err.Error(), "--project") {
 		t.Fatalf("without --project and a metadata service: %v, want an error naming --project", err)
 	}
 }
@@ -149,5 +166,100 @@ func TestTheProviderTakesNoCloudConfig(t *testing.T) {
 	}
 	if err := refuseCloudConfig(strings.NewReader("[Global]\naccess-token = abc\n")); err == nil {
 		t.Error("a cloud config is accepted")
+	}
+}
+
+// forbiddenMetadataService fails the test when anything asks it.
+func forbiddenMetadataService(t *testing.T) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("the metadata service was called: %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("ORIGINCLOUD_METADATA_ENDPOINT", srv.URL)
+}
+
+// With a token file, the client authenticates with what the security token
+// service gives for the file's current token, whatever credentials the
+// environment offers, and never asks the metadata service.
+func TestTheClientAuthenticatesWithTheTokenFile(t *testing.T) {
+	forbiddenMetadataService(t)
+	t.Setenv("ORIGINCLOUD_ACCESS_TOKEN", "from-environment")
+	t.Setenv("ORIGINCLOUD_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "key.json"))
+	t.Setenv("ORIGINCLOUD_OIDC_TOKEN", "from-oidc")
+	t.Setenv("ORIGINCLOUD_IMPERSONATE_SERVICE_ACCOUNT", "//iam.origincloudapis.eu/organizations/o/serviceAccounts/other")
+
+	var mu sync.Mutex
+	var subjects, auth []string
+	sts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		subjects = append(subjects, r.PostFormValue("subject_token"))
+		w.Header().Set("Content-Type", "application/json")
+		// It expires within the SDK's margin, so that every call exchanges.
+		_, _ = w.Write([]byte(`{"access_token":"for-` + r.PostFormValue("subject_token") + `","token_type":"Bearer","expires_in":1}`))
+	}))
+	t.Cleanup(sts.Close)
+	t.Setenv("ORIGINCLOUD_STS_ENDPOINT", sts.URL)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		auth = append(auth, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"name":"projects/p/zones/eu-central1-az1/instances/i-1"}`))
+	}))
+	t.Cleanup(api.Close)
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	credentials, err := credentialsFor(&settings{credentials: credentialsTokenFile, tokenFile: tokenFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := newClient(context.Background(), "", credentials, core.WithEndpoint(api.URL), core.WithHTTPClient(api.Client()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{"first", "rotated"} {
+		if err := os.WriteFile(tokenFile, []byte(token+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := computev1beta1.NewInstanceClient(client).GetInstance(context.Background(), &computev1beta1.GetInstanceRequest{Name: "projects/p/zones/eu-central1-az1/instances/i-1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(subjects, ","); got != "first,rotated" {
+		t.Errorf("the exchanged tokens are %q", got)
+	}
+	if got := strings.Join(auth, ","); got != "Bearer for-first,Bearer for-rotated" {
+		t.Errorf("the API was called with %q", got)
+	}
+}
+
+func TestStartingWithATokenFile(t *testing.T) {
+	forbiddenMetadataService(t)
+	s := settings{credentials: credentialsTokenFile, tokenFile: "/nonexistent", clusterName: "kubernetes"}
+	if _, err := newProvider(context.Background(), &s, nil); err == nil || !strings.Contains(err.Error(), "--project is required") {
+		t.Errorf("without --project: %v", err)
+	}
+	s.project = "flag-project"
+	if _, err := newProvider(context.Background(), &s, nil); err != nil {
+		t.Errorf("with --project: %v", err)
+	}
+	s.tokenFile = ""
+	if _, err := newProvider(context.Background(), &s, nil); err == nil || !strings.Contains(err.Error(), "--federated-token-file") {
+		t.Errorf("without a token file: %v", err)
+	}
+}
+
+func TestAnUnknownCredentialSourceIsRefused(t *testing.T) {
+	forbiddenMetadataService(t)
+	for _, source := range []string{"", "environment"} {
+		_, err := newProvider(context.Background(), &settings{credentials: source, project: "p", clusterName: "kubernetes"}, nil)
+		if err == nil || !strings.Contains(err.Error(), "--credentials") {
+			t.Errorf("--credentials=%q: %v", source, err)
+		}
 	}
 }
