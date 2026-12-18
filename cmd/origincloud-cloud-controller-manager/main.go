@@ -1,7 +1,9 @@
 // Command origincloud-cloud-controller-manager is Kubernetes' cloud
 // controller manager with the Origin Cloud provider, `origincloud`, for a
 // cluster whose nodes are Origin Cloud instances and run with
-// `--cloud-provider=external`. Run it with `--cloud-provider=origincloud`.
+// `--cloud-provider=external`. Run it with `--cloud-provider=origincloud`,
+// on a node of the cluster, or outside it with
+// `--credentials=federated-token-file`.
 package main
 
 import (
@@ -35,11 +37,14 @@ import (
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
-// settings are the provider's own flags. None of them takes a credential:
-// the provider authenticates as its instance's service account only.
+// settings are the provider's own flags. None of them takes a credential's
+// value: --credentials picks its source, and --federated-token-file names a
+// file.
 type settings struct {
-	project string
-	region  string
+	project     string
+	region      string
+	credentials string
+	tokenFile   string
 	// clusterName is Kubernetes' --cluster-name, which tags what the
 	// provider creates; cloudInitializer takes it from the shared config.
 	clusterName string
@@ -73,8 +78,10 @@ func newCommand(s *settings, stop <-chan struct{}) (*cobra.Command, error) {
 }
 
 func addFlags(fs *pflag.FlagSet, s *settings) {
-	fs.StringVar(&s.project, "project", "", "the project whose instances are the cluster's nodes (default: the project of the instance the cloud controller manager runs on, from the metadata service)")
+	fs.StringVar(&s.project, "project", "", "the project whose instances are the cluster's nodes (default: with --credentials=metadata, the project of the instance the cloud controller manager runs on; required with --credentials=federated-token-file)")
 	fs.StringVar(&s.region, "region", os.Getenv("ORIGINCLOUD_REGION"), "the region whose API to call (default $ORIGINCLOUD_REGION; empty, the regionless one)")
+	fs.StringVar(&s.credentials, "credentials", credentialsMetadata, "where the Origin Cloud credential comes from: metadata, the service account of the instance the cloud controller manager runs on, or federated-token-file, the workload service account the token in --federated-token-file is exchanged for")
+	fs.StringVar(&s.tokenFile, "federated-token-file", os.Getenv("ORIGINCLOUD_OIDC_TOKEN_FILE"), "with --credentials=federated-token-file, the file holding the Kubernetes service account token to exchange, read again at every exchange (default $ORIGINCLOUD_OIDC_TOKEN_FILE)")
 }
 
 // cloudInitializer initializes the provider. It refuses to start with a
@@ -100,20 +107,28 @@ func cloudInitializer(c *config.CompletedConfig, s *settings) cloudprovider.Inte
 }
 
 // newProvider returns the provider. It takes no cloud config: every
-// setting is a flag, and the credentials are the instance's own.
+// setting is a flag, and --credentials names where the credential comes from.
 func newProvider(ctx context.Context, s *settings, cloudConfig io.Reader) (cloudprovider.Interface, error) {
 	if err := refuseCloudConfig(cloudConfig); err != nil {
 		return nil, err
 	}
-	meta := metadata.Client{Endpoint: os.Getenv("ORIGINCLOUD_METADATA_ENDPOINT")}
+	credentials, err := credentialsFor(s)
+	if err != nil {
+		return nil, err
+	}
 	project := s.project
 	if project == "" {
-		var err error
+		// Only the instance's own credentials say there is an instance,
+		// and so a metadata service to ask.
+		if s.credentials != credentialsMetadata {
+			return nil, fmt.Errorf("--project is required with --credentials=%s: there is no instance to take it from", s.credentials)
+		}
+		meta := metadata.Client{Endpoint: os.Getenv("ORIGINCLOUD_METADATA_ENDPOINT")}
 		if project, err = projectOfInstance(ctx, meta); err != nil {
 			return nil, fmt.Errorf("finding the project (set --project to name it): %w", err)
 		}
 	}
-	client, err := newClient(ctx, s.region)
+	client, err := newClient(ctx, s.region, credentials)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +136,7 @@ func newProvider(ctx context.Context, s *settings, cloudConfig io.Reader) (cloud
 	if err != nil {
 		return nil, err
 	}
-	klog.InfoS("Origin Cloud provider ready", "version", version, "project", project, "region", s.region, "cluster", s.clusterName)
+	klog.InfoS("Origin Cloud provider ready", "version", version, "project", project, "region", s.region, "cluster", s.clusterName, "credentials", s.credentials)
 	return p, nil
 }
 
@@ -137,7 +152,7 @@ func refuseCloudConfig(cloudConfig io.Reader) error {
 		return fmt.Errorf("reading --cloud-config: %w", err)
 	}
 	if strings.TrimSpace(string(data)) != "" {
-		return errors.New("the origincloud provider takes no --cloud-config: its settings are the flags --project and --region, and it authenticates as its instance's service account")
+		return errors.New("the origincloud provider takes no --cloud-config: its settings are flags, and --credentials names where its credential comes from")
 	}
 	return nil
 }
@@ -152,16 +167,11 @@ func projectOfInstance(ctx context.Context, meta metadata.Client) (string, error
 	return provider.ProjectOfFullName(inst.Name)
 }
 
-// newClient returns an API client that authenticates as the service
-// account of the instance the cloud controller manager runs on, through
-// the instance's metadata service. It takes no other credentials: no
-// static key, token or file is read, whatever the environment holds, and
-// no service account is impersonated. extra is for tests.
-func newClient(ctx context.Context, region string, extra ...core.Option) (*core.Client, error) {
-	credentials := core.InstanceMetadata()
-	if endpoint := os.Getenv("ORIGINCLOUD_METADATA_ENDPOINT"); endpoint != "" {
-		credentials.Endpoint = endpoint
-	}
+// newClient returns an API client that authenticates with credentials, from
+// credentialsFor, and nothing else: no static key, token or file of the SDK's
+// is read, whatever the environment holds, and no service account is
+// impersonated. extra is for tests.
+func newClient(ctx context.Context, region string, credentials core.Credentials, extra ...core.Option) (*core.Client, error) {
 	opts := []core.Option{
 		core.WithCredentials(credentials),
 		core.WithImpersonateServiceAccount(""),

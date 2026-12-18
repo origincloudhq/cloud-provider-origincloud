@@ -9,6 +9,9 @@ instance is deleted, the `Node` of a stopped instance is marked as shut
 down, and a `Service` of type `LoadBalancer` gets an Origin Cloud network
 load balancer.
 
+It runs on a node of the cluster, or
+[outside it](#run-outside-the-cluster).
+
 The cloud controller manager calls Origin Cloud's public REST API through
 [`go.origincloud.eu/sdk`](https://github.com/origincloudhq/sdk-go). It is
 built on the Kubernetes 1.37 libraries (`k8s.io/cloud-provider` and the
@@ -141,7 +144,7 @@ project (see [Tags](#tags)). Set it in an overlay, a directory with this
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
-  - https://github.com/origincloudhq/cloud-provider-origincloud/deploy?ref=v0.1.0
+  - https://github.com/origincloudhq/cloud-provider-origincloud/deploy?ref=v0.2.0
 configMapGenerator:
   - name: origincloud-cloud-controller-manager
     namespace: kube-system
@@ -181,6 +184,64 @@ Kubernetes permission the controllers need granted to the cloud controller
 manager's service account (`hack/check_rbac.py`), the provider, the
 cluster name's source, one replica with leader election, and every image
 pinned. It needs `kubectl`, `kubeconform` and Python with PyYAML.
+
+## Run outside the cluster
+
+The cloud controller manager can run off the cluster's nodes, such as in a
+provider-run control plane, where it has no instance and no metadata service.
+It then reaches the cluster's API server with a kubeconfig, and gets its
+Origin Cloud credential by exchanging a Kubernetes service account token at
+the security token service (`https://sts.origincloudapis.eu`):
+
+```sh
+origincloud-cloud-controller-manager \
+  --cloud-provider=origincloud \
+  --cluster-name=my-cluster \
+  --credentials=federated-token-file \
+  --federated-token-file=/var/run/secrets/origincloud/token \
+  --project=my-project \
+  --kubeconfig=/etc/origincloud-ccm/kubeconfig \
+  --authentication-kubeconfig=/etc/origincloud-ccm/kubeconfig \
+  --authorization-kubeconfig=/etc/origincloud-ccm/kubeconfig \
+  --controllers=cloud-node-controller,cloud-node-lifecycle-controller,service-lb-controller \
+  --configure-cloud-routes=false \
+  --leader-elect=true \
+  --leader-elect-resource-namespace=kube-system
+```
+
+- **The cluster** whose nodes it manages is the one `--kubeconfig` names. Its
+  kubelets run with `--cloud-provider=external`, as in
+  [Prerequisites](#prerequisites). Apply `deploy/rbac.yaml` to it, and make
+  the kubeconfig's user the service account
+  `kube-system/origincloud-cloud-controller-manager` that the file binds
+  (create the `ServiceAccount` too), or bind the same roles to another user.
+  `--authentication-kubeconfig` and `--authorization-kubeconfig` are what the
+  secure port (`10258`) checks its callers with; without them it looks for an
+  in-cluster configuration and fails to start.
+- **The token** is a Kubernetes service account token with the audience
+  `https://sts.origincloudapis.eu`. Where the cloud controller manager runs as
+  a pod of another cluster, mount it as a projected volume, which the kubelet
+  rotates; the file is read again at every exchange:
+
+  ```yaml
+  volumes:
+    - name: origincloud-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              path: token
+              audience: https://sts.origincloudapis.eu
+              expirationSeconds: 3600
+  ```
+
+  mounted at `/var/run/secrets/origincloud`, and readable by the user the
+  image runs as (`65532`).
+- **The service account** is a workload service account with a federated
+  credential that trusts the token's issuer, audience and subject, bound to
+  `roles/compute.cloud-controller` on `--project`.
+- **The token file is the credential.** Whoever can read it, or create a token
+  for the service account it belongs to, can act as the cloud controller
+  manager. Keep both to the cloud controller manager.
 
 ## Image
 
@@ -385,16 +446,27 @@ API sends along. Kubernetes' controllers retry every error.
 
 ## Credentials
 
-The cloud controller manager authenticates as the service account of the
-instance it runs on, through the instance's metadata service. It reads no
-other credentials: no flag, file or environment variable takes a static
-key, the token and credentials-file variables of the SDK are ignored, no
-service account is impersonated, and `--cloud-config` is refused unless
-it is empty. Give the instances that run it a service account bound to the
-built-in role `roles/compute.cloud-controller` on the cluster's project. It
-covers the node part and the load balancer part: instances (read, and their
-tags), network load balancers and their listeners, target groups, floating
-IPs, subnets and network interfaces.
+`--credentials` picks where the Origin Cloud credential comes from:
+
+- `metadata`, the default: the service account of the instance the cloud
+  controller manager runs on, through the instance's metadata service. Give
+  the instances that run it a service account bound to the built-in role
+  `roles/compute.cloud-controller` on the cluster's project.
+- `federated-token-file`: the workload service account that the token in
+  `--federated-token-file` is exchanged for (see
+  [Run outside the cluster](#run-outside-the-cluster)). The metadata service
+  is never called, so `--project` is required. **The token file is the
+  credential**: whoever can read it, or create a token for its Kubernetes
+  service account, can act as the cloud controller manager.
+
+It reads no other credentials: no flag or environment variable takes a static
+key, the token and credentials-file variables of the SDK are ignored, neither
+source falls back to the other, no service account is impersonated, and
+`--cloud-config` is refused unless it is empty.
+
+The role covers the node part and the load balancer part: instances (read, and
+their tags), network load balancers and their listeners, target groups,
+floating IPs, subnets and network interfaces.
 
 ## Flags
 
@@ -404,13 +476,15 @@ and these of its own:
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--project` | the project of the instance it runs on | The project whose instances are the cluster's nodes |
+| `--credentials` | `metadata` | Where the credential comes from: `metadata` or `federated-token-file` |
+| `--federated-token-file` | `$ORIGINCLOUD_OIDC_TOKEN_FILE` | With `federated-token-file`, the file holding the token to exchange |
+| `--project` | with `metadata`, the project of the instance it runs on; otherwise required | The project whose instances are the cluster's nodes |
 | `--region` | `$ORIGINCLOUD_REGION` | The region whose API to call; empty, the regionless one |
 
-Without `--project`, the project is the one in the instance's name the
-metadata service answers (`GET /origin/v1/instance`). It runs on the node's
-network (`hostNetwork`), because the metadata service answers only an
-instance's own address.
+With `--credentials=metadata` and no `--project`, the project is the one in the
+instance's name the metadata service answers (`GET /origin/v1/instance`). The
+installed `Deployment` runs on the node's network (`hostNetwork`), because the
+metadata service answers only an instance's own address.
 
 ## Development
 

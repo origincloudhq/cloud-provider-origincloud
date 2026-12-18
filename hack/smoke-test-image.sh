@@ -18,7 +18,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 echo "== help"
 help="$(docker run --rm "${image}" --help 2>&1)" || fail "the image doesn't start: ${help}"
-for flag in --cloud-provider --cluster-name --project --region; do
+for flag in --cloud-provider --cluster-name --project --region \
+  --credentials --federated-token-file; do
   grep -q -- "${flag} " <<<"${help}" || fail "--help doesn't list ${flag}"
 done
 
