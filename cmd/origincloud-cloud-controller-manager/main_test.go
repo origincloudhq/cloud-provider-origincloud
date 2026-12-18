@@ -59,8 +59,17 @@ func TestTheCredentialFlagsDefaults(t *testing.T) {
 	t.Setenv("ORIGINCLOUD_OIDC_TOKEN_FILE", "/var/run/token")
 	s := &settings{}
 	addFlags(pflag.NewFlagSet("origincloud", pflag.ContinueOnError), s)
-	if s.credentials != "metadata" || s.tokenFile != "/var/run/token" {
+	// The variable is read with the token file source only, so that alone it
+	// doesn't make the default source refuse to start.
+	if s.credentials != "metadata" || s.tokenFile != "" {
 		t.Fatalf("--credentials=%q --federated-token-file=%q", s.credentials, s.tokenFile)
+	}
+	if _, err := credentialsFor(s); err != nil {
+		t.Errorf("the default source with ORIGINCLOUD_OIDC_TOKEN_FILE set: %v", err)
+	}
+	s.credentials = credentialsTokenFile
+	if _, err := credentialsFor(s); err != nil {
+		t.Errorf("the token file source with ORIGINCLOUD_OIDC_TOKEN_FILE only: %v", err)
 	}
 }
 
@@ -249,6 +258,7 @@ func TestStartingWithATokenFile(t *testing.T) {
 		t.Errorf("with --project: %v", err)
 	}
 	s.tokenFile = ""
+	t.Setenv("ORIGINCLOUD_OIDC_TOKEN_FILE", "")
 	if _, err := newProvider(context.Background(), &s, nil); err == nil || !strings.Contains(err.Error(), "--federated-token-file") {
 		t.Errorf("without a token file: %v", err)
 	}
@@ -261,5 +271,164 @@ func TestAnUnknownCredentialSourceIsRefused(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "--credentials") {
 			t.Errorf("--credentials=%q: %v", source, err)
 		}
+	}
+}
+
+func TestATokenFileWithTheMetadataSourceIsRefused(t *testing.T) {
+	forbiddenMetadataService(t)
+	s := &settings{clusterName: "kubernetes", project: "p"}
+	fs := pflag.NewFlagSet("origincloud", pflag.ContinueOnError)
+	addFlags(fs, s)
+	if err := fs.Parse([]string{"--project=p", "--federated-token-file=/var/run/token"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newProvider(context.Background(), s, nil); err == nil || !strings.Contains(err.Error(), "--federated-token-file") {
+		t.Fatalf("got %v, want a refusal naming --federated-token-file", err)
+	}
+}
+
+func TestTheSTSEndpointMustBeHTTPS(t *testing.T) {
+	s := &settings{credentials: credentialsTokenFile, tokenFile: "/var/run/token"}
+	for endpoint, ok := range map[string]bool{
+		"":                             true,
+		"https://sts.example.com":      true,
+		"http://127.0.0.1:8080":        true,
+		"http://[::1]:8080":            true,
+		"http://localhost:8080":        true,
+		"http://sts.example.com":       false,
+		"http://10.0.0.1":              false,
+		"http://localhost.example.com": false,
+		"sts.example.com":              false,
+		"https://":                     false,
+	} {
+		t.Setenv("ORIGINCLOUD_STS_ENDPOINT", endpoint)
+		if _, err := credentialsFor(s); (err == nil) != ok {
+			t.Errorf("ORIGINCLOUD_STS_ENDPOINT=%q: %v", endpoint, err)
+		}
+	}
+}
+
+// federated is a client on the token file source, with a security token
+// service that answers with sts and an API that counts the Authorization
+// headers it is sent.
+type federated struct {
+	tokenFile string
+	get       func() error
+
+	mu        sync.Mutex
+	exchanges int
+	auth      []string
+}
+
+func newFederated(t *testing.T, sts http.HandlerFunc) *federated {
+	t.Helper()
+	forbiddenMetadataService(t)
+	f := &federated{tokenFile: filepath.Join(t.TempDir(), "token")}
+	stsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.exchanges++
+		f.mu.Unlock()
+		sts(w, r)
+	}))
+	t.Cleanup(stsServer.Close)
+	t.Setenv("ORIGINCLOUD_STS_ENDPOINT", stsServer.URL)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.auth = append(f.auth, r.Header.Get("Authorization"))
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"name":"projects/p/zones/eu-central1-az1/instances/i-1"}`))
+	}))
+	t.Cleanup(api.Close)
+	credentials, err := credentialsFor(&settings{credentials: credentialsTokenFile, tokenFile: f.tokenFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := newClient(context.Background(), "", credentials, core.WithEndpoint(api.URL), core.WithHTTPClient(api.Client()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.get = func() error {
+		_, err := computev1beta1.NewInstanceClient(client).GetInstance(context.Background(), &computev1beta1.GetInstanceRequest{Name: "projects/p/zones/eu-central1-az1/instances/i-1"})
+		return err
+	}
+	return f
+}
+
+func (f *federated) writeToken(t *testing.T, token string) {
+	t.Helper()
+	if err := os.WriteFile(f.tokenFile, []byte(token), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestALongLivedAccessTokenIsExchangedOnce(t *testing.T) {
+	f := newFederated(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"access","token_type":"Bearer","expires_in":3600}`))
+	})
+	f.writeToken(t, "subject")
+	for range 3 {
+		if err := f.get(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if got := strings.Join(f.auth, ","); f.exchanges != 1 || got != "Bearer access,Bearer access,Bearer access" {
+		t.Fatalf("%d exchanges, the API was called with %q", f.exchanges, got)
+	}
+}
+
+func TestAnUnusableTokenFileFails(t *testing.T) {
+	for name, content := range map[string]*string{"missing": nil, "empty": new(""), "blank": new(" \n")} {
+		t.Run(name, func(t *testing.T) {
+			f := newFederated(t, func(http.ResponseWriter, *http.Request) {})
+			if content != nil {
+				f.writeToken(t, *content)
+			}
+			if err := f.get(); err == nil || !strings.Contains(err.Error(), "token file") {
+				t.Fatalf("got %v, want an error about the token file", err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.exchanges != 0 || len(f.auth) != 0 {
+				t.Errorf("%d exchanges and %d API calls, want none", f.exchanges, len(f.auth))
+			}
+		})
+	}
+}
+
+func TestARefusedExchangeFailsWithoutTheToken(t *testing.T) {
+	const subject = "subject-token-value"
+	for name, answer := range map[string]struct {
+		status int
+		body   string
+	}{
+		"invalid grant":         {http.StatusBadRequest, `{"error":"invalid_grant","error_description":"` + subject + `"}`},
+		"forbidden":             {http.StatusForbidden, `{"error":"access_denied"}`},
+		"server error":          {http.StatusInternalServerError, `{"error":"server_error"}`},
+		"server error, no JSON": {http.StatusBadGateway, "bad gateway: " + subject},
+		"unavailable":           {http.StatusServiceUnavailable, subject},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFederated(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(answer.status)
+				_, _ = w.Write([]byte(answer.body))
+			})
+			f.writeToken(t, subject)
+			err := f.get()
+			if err == nil {
+				t.Fatal("the call succeeded")
+			}
+			if strings.Contains(err.Error(), subject) {
+				t.Errorf("the error holds the token: %v", err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.exchanges == 0 || len(f.auth) != 0 {
+				t.Errorf("%d exchanges and %d API calls, want an exchange and no call", f.exchanges, len(f.auth))
+			}
+		})
 	}
 }

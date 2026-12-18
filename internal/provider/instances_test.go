@@ -448,3 +448,39 @@ func TestNewRefusesAnInvalidProject(t *testing.T) {
 		}
 	}
 }
+
+// A node's kubelet writes its provider ID: one of another project is refused
+// before any request.
+func TestAProviderIDOfAnotherProjectIsRefused(t *testing.T) {
+	p, f := newProvider(t)
+	foreign := InstanceName{Project: "other-project", Zone: az1, Instance: "i-9"}
+	inst := instance(az1, "i-9", [2]string{"10.0.9.9", ""})
+	inst.Name = foreign.String()
+	f.PutInstance(inst)
+	n := node("rogue", foreign.ProviderID())
+
+	ctx := context.Background()
+	for method, call := range map[string]func() error{
+		"InstanceExists":   func() error { _, err := p.InstanceExists(ctx, n); return err },
+		"InstanceShutdown": func() error { _, err := p.InstanceShutdown(ctx, n); return err },
+		"InstanceMetadata": func() error { _, err := p.InstanceMetadata(ctx, n); return err },
+	} {
+		err := call()
+		if err == nil || errors.Is(err, cloudprovider.InstanceNotFound) {
+			t.Errorf("%s: %v, want a refusal that doesn't delete the node", method, err)
+			continue
+		}
+		for _, want := range []string{"rogue", "other-project", project} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %v doesn't name %s", method, err, want)
+			}
+		}
+	}
+	members, err := p.members(ctx, []*v1.Node{n})
+	if err != nil || len(members) != 0 {
+		t.Errorf("members = %v, %v, want none", members, err)
+	}
+	if len(f.Calls) != 0 {
+		t.Errorf("the API was called: %v", f.Calls)
+	}
+}

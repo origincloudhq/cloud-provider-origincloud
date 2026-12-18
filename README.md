@@ -191,7 +191,11 @@ The cloud controller manager can run off the cluster's nodes, such as in a
 provider-run control plane, where it has no instance and no metadata service.
 It then reaches the cluster's API server with a kubeconfig, and gets its
 Origin Cloud credential by exchanging a Kubernetes service account token at
-the security token service (`https://sts.origincloudapis.eu`):
+the security token service (`https://sts.origincloudapis.eu`).
+`ORIGINCLOUD_STS_ENDPOINT` moves the exchange to another service. It is an
+override for tests and must be an https URL (plain http is taken for a
+loopback address only, such as a local test server's), or the cloud
+controller manager refuses to start:
 
 ```sh
 origincloud-cloud-controller-manager \
@@ -266,7 +270,9 @@ controllers then ask the provider about each node.
 - **Provider ID**: `origincloud://` followed by the instance's resource name,
   `origincloud://projects/{project}/zones/{zone}/instances/{instance}`. A
   provider ID is parsed strictly: any other form is an error, and nothing is
-  completed from parts.
+  completed from parts. One that names another project than `--project` is
+  refused without a request, as a node's kubelet writes it: the `Node` is
+  neither initialized nor deleted, and load balancers leave it out.
 - **Finding a node's instance**: by its provider ID once it has one. A node
   without one, which the node controller is about to initialize, is found
   among the project's instances, in every zone that holds instances:
@@ -455,7 +461,8 @@ API sends along. Kubernetes' controllers retry every error.
 - `federated-token-file`: the workload service account that the token in
   `--federated-token-file` is exchanged for (see
   [Run outside the cluster](#run-outside-the-cluster)). The metadata service
-  is never called, so `--project` is required. **The token file is the
+  is never called, so `--project` is required. `--federated-token-file` with
+  `metadata` is refused at start. **The token file is the
   credential**: whoever can read it, or create a token for its Kubernetes
   service account, can act as the cloud controller manager.
 

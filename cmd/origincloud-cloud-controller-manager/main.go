@@ -81,7 +81,7 @@ func addFlags(fs *pflag.FlagSet, s *settings) {
 	fs.StringVar(&s.project, "project", "", "the project whose instances are the cluster's nodes (default: with --credentials=metadata, the project of the instance the cloud controller manager runs on; required with --credentials=federated-token-file)")
 	fs.StringVar(&s.region, "region", os.Getenv("ORIGINCLOUD_REGION"), "the region whose API to call (default $ORIGINCLOUD_REGION; empty, the regionless one)")
 	fs.StringVar(&s.credentials, "credentials", credentialsMetadata, "where the Origin Cloud credential comes from: metadata, the service account of the instance the cloud controller manager runs on, or federated-token-file, the workload service account the token in --federated-token-file is exchanged for")
-	fs.StringVar(&s.tokenFile, "federated-token-file", os.Getenv("ORIGINCLOUD_OIDC_TOKEN_FILE"), "with --credentials=federated-token-file, the file holding the Kubernetes service account token to exchange, read again at every exchange (default $ORIGINCLOUD_OIDC_TOKEN_FILE)")
+	fs.StringVar(&s.tokenFile, "federated-token-file", "", "with --credentials=federated-token-file, the file holding the Kubernetes service account token to exchange, read again at every exchange (default $ORIGINCLOUD_OIDC_TOKEN_FILE)")
 }
 
 // cloudInitializer initializes the provider. It refuses to start with a
