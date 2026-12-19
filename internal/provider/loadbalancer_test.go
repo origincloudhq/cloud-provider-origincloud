@@ -63,7 +63,7 @@ func newLBWorld(t *testing.T) *lbWorld {
 	t.Helper()
 	f := fake.New()
 	svcs := &services{}
-	p, err := New(Config{Cloud: f.Cloud(), Project: project, ClusterName: cluster, Services: svcs})
+	p, err := New(Config{Cloud: f.Cloud(), Project: project, ClusterName: cluster, Services: svcs, Nodes: &nodeList{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func newLBWorld(t *testing.T) *lbWorld {
 // and returns its node.
 func (w *lbWorld) node(name, zone, subnet string) *v1.Node {
 	inst := instance(zone, "i-"+name, [2]string{"10.0.0.1", ""})
-	inst.Tags = map[string]string{"team": "web"}
+	inst.Tags["team"] = "web"
 	w.f.PutInstance(inst)
 	w.f.PutNetworkInterface(&networkv1beta1.NetworkInterface{
 		Name:   relativeName(inst.GetNetworkInterfaces()[0]),

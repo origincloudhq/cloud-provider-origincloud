@@ -35,6 +35,10 @@ type Config struct {
 	// Services tells a Service's owner what the provider did with it; when
 	// nil, Initialize sets it up with the cluster's API.
 	Services Services
+	// Nodes lists the cluster's Nodes, which say what instance each holds;
+	// when nil, SetInformers sets it up with the cluster's informers. Until
+	// then, no instance is taken for a node's.
+	Nodes Nodes
 	// ZoneCacheTTL is how long the zone catalog is kept before it is read
 	// again; DefaultZoneCacheTTL when 0.
 	ZoneCacheTTL time.Duration
@@ -52,11 +56,13 @@ type Provider struct {
 	clusterName string
 	zones       *zoneCache
 	services    Services
+	nodes       Nodes
 }
 
 var _ cloudprovider.Interface = (*Provider)(nil)
 var _ cloudprovider.InstancesV2 = (*Provider)(nil)
 var _ cloudprovider.LoadBalancer = (*Provider)(nil)
+var _ cloudprovider.InformerUser = (*Provider)(nil)
 
 // New returns the provider for cfg.
 func New(cfg Config) (*Provider, error) {
@@ -76,6 +82,7 @@ func New(cfg Config) (*Provider, error) {
 		clusterName: cfg.ClusterName,
 		zones:       &zoneCache{api: cfg.Cloud.Zones, ttl: ttl},
 		services:    cfg.Services,
+		nodes:       cfg.Nodes,
 	}, nil
 }
 

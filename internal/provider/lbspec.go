@@ -20,7 +20,9 @@ import (
 // TagCluster and TagServiceUID, and it finds what it created by them,
 // never by name.
 const (
-	// TagCluster is the cluster's name, `--cluster-name`.
+	// TagCluster is the cluster's name, `--cluster-name`. On an instance,
+	// it says the instance is one of the cluster's nodes: whatever
+	// provisions the nodes sets it, and the provider only reads it.
 	TagCluster = "ccm.origincloud.eu/cluster"
 	// TagServiceUID is the UID of the Service the resource is for.
 	TagServiceUID = "ccm.origincloud.eu/service-uid"

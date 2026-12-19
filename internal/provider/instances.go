@@ -20,6 +20,17 @@ import (
 // never says which project the provider acts on.
 var errForeignProject = errors.New("provider ID of another project")
 
+// errNotClusterInstance refuses an instance that doesn't carry the cluster's
+// tag. A node's kubelet writes its provider ID, name and addresses, so only
+// the instance itself says which cluster it belongs to: its tags need the
+// project's compute permissions, which a kubelet doesn't have.
+var errNotClusterInstance = errors.New("instance is not the cluster's")
+
+// errUnusableNode refuses a Node whose own fields name no single instance:
+// a provider ID that doesn't parse, or addresses that match several
+// instances. The kubelet writes those fields, so they are the Node's fault.
+var errUnusableNode = errors.New("the node names no single instance")
+
 // InstanceExists reports whether the node's instance exists. It is false
 // only when the instance is gone: the API answers NOT_FOUND, or the
 // instance is TERMINATED, which it stays for a day before it is NOT_FOUND
@@ -79,12 +90,31 @@ func (p *Provider) InstanceMetadata(ctx context.Context, node *v1.Node) (*cloudp
 // one, else by the private IPv4 address its name carries, else by its
 // InternalIP addresses. An instance that is gone is
 // cloudprovider.InstanceNotFound. A provider ID of another project than the
-// provider's is errForeignProject, before any call.
+// provider's is errForeignProject, before any call. An instance without the
+// tag ccm.origincloud.eu/cluster=<cluster name> is errNotClusterInstance, and
+// one that another Node holds is errInstanceClaimed; neither is
+// cloudprovider.InstanceNotFound, so that the Node is never deleted for it.
 func (p *Provider) instanceOf(ctx context.Context, node *v1.Node) (*computev1beta1.Instance, InstanceName, error) {
+	inst, name, err := p.claimedInstance(ctx, node)
+	if err != nil {
+		return nil, InstanceName{}, err
+	}
+	if inst.GetTags()[TagCluster] != p.clusterName {
+		return nil, InstanceName{}, fmt.Errorf("node %s: %w: instance %s lacks the tag %s=%s, which whatever provisions the cluster's nodes must set", node.GetName(), errNotClusterInstance, name, TagCluster, p.clusterName)
+	}
+	if err := p.checkClaim(node, name); err != nil {
+		return nil, InstanceName{}, err
+	}
+	return inst, name, nil
+}
+
+// claimedInstance finds the instance the Node object claims to be. The claim
+// is the kubelet's: instanceOf checks it.
+func (p *Provider) claimedInstance(ctx context.Context, node *v1.Node) (*computev1beta1.Instance, InstanceName, error) {
 	if node.Spec.ProviderID != "" {
 		name, err := ParseProviderID(node.Spec.ProviderID)
 		if err != nil {
-			return nil, InstanceName{}, fmt.Errorf("node %s: %w", node.GetName(), err)
+			return nil, InstanceName{}, fmt.Errorf("node %s: %w: %w", node.GetName(), errUnusableNode, err)
 		}
 		if name.Project != p.project {
 			return nil, InstanceName{}, fmt.Errorf("node %s: %w: it names project %s, the cluster's is %s", node.GetName(), errForeignProject, name.Project, p.project)
@@ -110,14 +140,30 @@ func (p *Provider) instanceOf(ctx context.Context, node *v1.Node) (*computev1bet
 // the private IPv4 address the node's name carries (`ip-a-b-c-d.internal`,
 // which is the guest's hostname), else the node's InternalIP addresses. A
 // terminated instance is no candidate: its address may be another's by
-// now.
+// now. The cluster's instances, those with its tag, are matched first, so
+// that another instance with the same address, such as one in another VPC,
+// is no second match.
 func (p *Provider) findInstance(ctx context.Context, node *v1.Node) (*computev1beta1.Instance, InstanceName, error) {
-	candidates, err := p.projectInstances(ctx)
+	all, err := p.projectInstances(ctx)
 	if err != nil {
 		return nil, InstanceName{}, err
 	}
+	var cluster []*computev1beta1.Instance
+	for _, inst := range all {
+		if inst.GetTags()[TagCluster] == p.clusterName {
+			cluster = append(cluster, inst)
+		}
+	}
+	match := func(addrs []netip.Addr) (*computev1beta1.Instance, error) {
+		found, err := matchAddresses(cluster, addrs, node.GetName())
+		if err != nil || found != nil {
+			return found, err
+		}
+		// Found among the others, instanceOf refuses it as not the cluster's.
+		return matchAddresses(all, addrs, node.GetName())
+	}
 	if addr, ok := addressInNodeName(node.GetName()); ok {
-		found, err := matchAddresses(candidates, []netip.Addr{addr}, node.GetName())
+		found, err := match([]netip.Addr{addr})
 		if err != nil || found != nil {
 			return foundInstance(found, err)
 		}
@@ -131,7 +177,7 @@ func (p *Provider) findInstance(ctx context.Context, node *v1.Node) (*computev1b
 			internal = append(internal, addr.Unmap())
 		}
 	}
-	found, err := matchAddresses(candidates, internal, node.GetName())
+	found, err := match(internal)
 	if err != nil {
 		return nil, InstanceName{}, err
 	}
@@ -197,7 +243,7 @@ func matchAddresses(candidates []*computev1beta1.Instance, addrs []netip.Addr, n
 	for i, inst := range found {
 		names[i] = inst.GetName()
 	}
-	return nil, fmt.Errorf("node %s: its addresses %v match more than one instance: %s; set its provider ID", node, addrs, strings.Join(names, ", "))
+	return nil, fmt.Errorf("node %s: %w: its addresses %v match more than one instance: %s; set its provider ID", node, errUnusableNode, addrs, strings.Join(names, ", "))
 }
 
 func hasAddress(inst *computev1beta1.Instance, addr netip.Addr) bool {
