@@ -15,6 +15,11 @@ import (
 	cloudprovider "k8s.io/cloud-provider"
 )
 
+// errForeignProject refuses a provider ID that names an instance of another
+// project than the provider's. A node's kubelet writes its provider ID, so it
+// never says which project the provider acts on.
+var errForeignProject = errors.New("provider ID of another project")
+
 // InstanceExists reports whether the node's instance exists. It is false
 // only when the instance is gone: the API answers NOT_FOUND, or the
 // instance is TERMINATED, which it stays for a day before it is NOT_FOUND
@@ -73,12 +78,16 @@ func (p *Provider) InstanceMetadata(ctx context.Context, node *v1.Node) (*cloudp
 // instanceOf finds the node's instance: by its provider ID when it has
 // one, else by the private IPv4 address its name carries, else by its
 // InternalIP addresses. An instance that is gone is
-// cloudprovider.InstanceNotFound.
+// cloudprovider.InstanceNotFound. A provider ID of another project than the
+// provider's is errForeignProject, before any call.
 func (p *Provider) instanceOf(ctx context.Context, node *v1.Node) (*computev1beta1.Instance, InstanceName, error) {
 	if node.Spec.ProviderID != "" {
 		name, err := ParseProviderID(node.Spec.ProviderID)
 		if err != nil {
 			return nil, InstanceName{}, fmt.Errorf("node %s: %w", node.GetName(), err)
+		}
+		if name.Project != p.project {
+			return nil, InstanceName{}, fmt.Errorf("node %s: %w: it names project %s, the cluster's is %s", node.GetName(), errForeignProject, name.Project, p.project)
 		}
 		inst, err := p.cloud.Instances.GetInstance(ctx, &computev1beta1.GetInstanceRequest{Name: name.String()})
 		if err != nil {

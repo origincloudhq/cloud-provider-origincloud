@@ -210,8 +210,9 @@ type member struct {
 }
 
 // members returns the instances of nodes, by node name, without the nodes
-// labeled node.kubernetes.io/exclude-from-external-load-balancers and
-// those whose instance is gone.
+// labeled node.kubernetes.io/exclude-from-external-load-balancers, those
+// whose instance is gone and those whose provider ID names another project:
+// one such node must not stop every Service.
 func (p *Provider) members(ctx context.Context, nodes []*v1.Node) ([]member, error) {
 	var members []member
 	for _, node := range nodes {
@@ -221,6 +222,10 @@ func (p *Provider) members(ctx context.Context, nodes []*v1.Node) ([]member, err
 		inst, name, err := p.instanceOf(ctx, node)
 		if errors.Is(err, cloudprovider.InstanceNotFound) {
 			klog.InfoS("Leaving out a node whose instance is gone", "node", node.GetName(), "err", err)
+			continue
+		}
+		if errors.Is(err, errForeignProject) {
+			klog.ErrorS(err, "Leaving out a node", "node", node.GetName())
 			continue
 		}
 		if err != nil {
