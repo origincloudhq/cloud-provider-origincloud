@@ -53,7 +53,8 @@ func credentialsFor(s *settings) (core.Credentials, error) {
 		}
 		endpoint := os.Getenv("ORIGINCLOUD_STS_ENDPOINT")
 		if endpoint != "" && !secureEndpoint(endpoint) {
-			return nil, fmt.Errorf("ORIGINCLOUD_STS_ENDPOINT must be an https URL, got %q: the token is sent there", endpoint)
+			// The value isn't repeated: a URL can carry a password.
+			return nil, errors.New("ORIGINCLOUD_STS_ENDPOINT must be an https URL, or http to a loopback address: the token is sent there")
 		}
 		credentials := core.FederatedFromFile(tokenFile)
 		credentials.Endpoint = endpoint
@@ -68,7 +69,7 @@ func credentialsFor(s *settings) (core.Credentials, error) {
 // is the SDK's rule for its other exchanges; it has none for this one.
 func secureEndpoint(endpoint string) bool {
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Hostname() == "" {
 		return false
 	}
 	switch u.Scheme {

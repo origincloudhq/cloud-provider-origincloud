@@ -290,20 +290,27 @@ func TestATokenFileWithTheMetadataSourceIsRefused(t *testing.T) {
 func TestTheSTSEndpointMustBeHTTPS(t *testing.T) {
 	s := &settings{credentials: credentialsTokenFile, tokenFile: "/var/run/token"}
 	for endpoint, ok := range map[string]bool{
-		"":                             true,
-		"https://sts.example.com":      true,
-		"http://127.0.0.1:8080":        true,
-		"http://[::1]:8080":            true,
-		"http://localhost:8080":        true,
-		"http://sts.example.com":       false,
-		"http://10.0.0.1":              false,
-		"http://localhost.example.com": false,
-		"sts.example.com":              false,
-		"https://":                     false,
+		"":                              true,
+		"https://sts.example.com":       true,
+		"http://127.0.0.1:8080":         true,
+		"http://[::1]:8080":             true,
+		"http://localhost:8080":         true,
+		"http://sts.example.com":        false,
+		"http://10.0.0.1":               false,
+		"http://localhost.example.com":  false,
+		"sts.example.com":               false,
+		"https://":                      false,
+		"https://:443":                  false,
+		"HTTPS://sts.example.com":       true,
+		"http://127.0.0.1@evil.example": false,
 	} {
 		t.Setenv("ORIGINCLOUD_STS_ENDPOINT", endpoint)
-		if _, err := credentialsFor(s); (err == nil) != ok {
+		_, err := credentialsFor(s)
+		if (err == nil) != ok {
 			t.Errorf("ORIGINCLOUD_STS_ENDPOINT=%q: %v", endpoint, err)
+		}
+		if err != nil && endpoint != "" && strings.Contains(err.Error(), endpoint) {
+			t.Errorf("the refusal repeats the endpoint: %v", err)
 		}
 	}
 }
