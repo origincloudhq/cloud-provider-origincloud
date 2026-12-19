@@ -71,5 +71,5 @@ func (p *Provider) checkClaim(node *v1.Node, name InstanceName) error {
 
 // byAge orders Nodes by creation time, then by name.
 func byAge(a, b *v1.Node) int {
-	return cmp.Or(a.CreationTimestamp.Time.Compare(b.CreationTimestamp.Time), strings.Compare(a.Name, b.Name))
+	return cmp.Or(a.CreationTimestamp.Compare(b.CreationTimestamp.Time), strings.Compare(a.Name, b.Name))
 }
