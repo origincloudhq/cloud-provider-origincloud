@@ -25,7 +25,7 @@ const (
 func newProvider(t *testing.T) (*Provider, *fake.Cloud) {
 	t.Helper()
 	f := fake.New()
-	p, err := New(Config{Cloud: f.Cloud(), Project: project, ClusterName: cluster, Services: &services{}})
+	p, err := New(Config{Cloud: f.Cloud(), Project: project, ClusterName: cluster, Services: &services{}, Nodes: &nodeList{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,6 +47,7 @@ func instance(zone, id string, addrs ...[2]string) *computev1beta1.Instance {
 		Name:         instanceName(zone, id),
 		InstanceType: "//compute.origincloudapis.eu/instanceTypes/gp1.core.2",
 		State:        computev1beta1.Instance_RUNNING,
+		Tags:         map[string]string{TagCluster: cluster},
 	}
 	for i, a := range addrs {
 		nic := nicName(zone, id+"-nic"+string(rune('0'+i)))
@@ -265,7 +266,7 @@ func TestAddresses(t *testing.T) {
 		},
 		{
 			name: "an interface not attached yet",
-			inst: &computev1beta1.Instance{Name: instanceName(az1, "i-1"), State: computev1beta1.Instance_INITIALIZING},
+			inst: &computev1beta1.Instance{Name: instanceName(az1, "i-1"), State: computev1beta1.Instance_INITIALIZING, Tags: map[string]string{TagCluster: cluster}},
 			want: []v1.NodeAddress{{Type: v1.NodeHostName, Address: "node"}},
 		},
 	} {

@@ -61,6 +61,24 @@ the node, with `/healthz` for the liveness probe.
 
 ### Prerequisites
 
+- **The cluster's tag on every node instance.** Each instance that is a node
+  must carry the tag `ccm.origincloud.eu/cluster=<cluster name>`, with the
+  value of `--cluster-name` (`CLUSTER_NAME` in the manifests). Without it the
+  node is never initialized, and no load balancer forwards to it. Whatever
+  provisions the node sets the tag: you, a launch template, Cluster API or a
+  managed Kubernetes service. The cloud controller manager never sets it, and
+  a kubelet can't: changing an instance's tags needs the project's compute
+  permissions. On an instance that exists, with the
+  [`origin` CLI](https://github.com/origincloudhq/cli):
+
+  ```sh
+  instance=projects/my-project/zones/eu-central1-az1/instances/i-0a1b2c3d
+  # --tag replaces all of an instance's tags: read them first, and give
+  # every one to keep as a --tag of its own.
+  origin compute get-instance --instance "${instance}" -o json
+  origin compute update-instance --instance "${instance}" \
+    --tag ccm.origincloud.eu/cluster=my-cluster
+  ```
 - **The nodes' service account.** The cloud controller manager
   authenticates as the service account of the instance it runs on (see
   [Credentials](#credentials)). Bind `roles/compute.cloud-controller` on the
@@ -119,6 +137,18 @@ and on every agent:
 k3s agent \
   --kubelet-arg=cloud-provider=external \
   --kube-proxy-arg=healthz-bind-address=0.0.0.0
+```
+
+Every server's and agent's instance also needs the cluster's name, the
+`CLUSTER_NAME` you install with below, as a tag (see
+[Prerequisites](#prerequisites)):
+
+```sh
+# For each instance. --tag replaces all of its tags, so repeat it for every
+# tag to keep.
+origin compute update-instance \
+  --instance projects/my-project/zones/eu-central1-az1/instances/i-0a1b2c3d \
+  --tag ccm.origincloud.eu/cluster=my-cluster
 ```
 
 Add `--kubelet-arg=provider-id=...` to either, as above, to name each node's
@@ -273,6 +303,18 @@ controllers then ask the provider about each node.
   completed from parts. One that names another project than `--project` is
   refused without a request, as a node's kubelet writes it: the `Node` is
   neither initialized nor deleted, and load balancers leave it out.
+- **Which instances are nodes**: a kubelet writes its node's provider ID,
+  name and addresses, so what the `Node` says isn't enough.
+  - The instance must carry the tag
+    `ccm.origincloud.eu/cluster=<cluster name>`, whether it is found by
+    provider ID or by address.
+  - Only one `Node` holds an instance: the one whose provider ID names it,
+    and of several, the one created first. Another `Node` on that instance is
+    refused. A `Node` left over from a renamed instance holds it too, until
+    you delete it.
+
+  A refused `Node` is neither initialized nor deleted, load balancers leave
+  it out, and the cloud controller manager logs why.
 - **Finding a node's instance**: by its provider ID once it has one. A node
   without one, which the node controller is about to initialize, is found
   among the project's instances, in every zone that holds instances:
@@ -386,11 +428,13 @@ event.
 
 ### Tags
 
-The provider finds what it created by its tags, never by its name.
+The provider finds what it created by its tags, never by its name. It takes
+an instance for a node only by its tag too.
 
 | Tag | On | Value |
 |---|---|---|
 | `ccm.origincloud.eu/cluster` | load balancers, listeners, target groups, floating IPs it created | the cluster's name, `--cluster-name` |
+| `ccm.origincloud.eu/cluster` | every node's instance, set by whatever provisions the node, never by the cloud controller manager (see [Prerequisites](#prerequisites)) | the same |
 | `ccm.origincloud.eu/service-uid` | the same | the Service's UID |
 | `ccm.origincloud.eu/service-port` | listeners, target groups | the Service port's protocol and port, such as `TCP-443` |
 | `origin:name` | the same | `<cluster>/<namespace>/<service>`, and `-<port name or number>` on a listener and a target group; at most 128 characters |

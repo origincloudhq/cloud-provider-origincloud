@@ -5,6 +5,10 @@
 #   kubectl apply -k deploy/      (after naming the cluster, see README)
 #
 # The kubelets must run with --cloud-provider=external; see the README.
+#
+# Every node's instance must carry the tag
+# ccm.origincloud.eu/cluster=<CLUSTER_NAME>, set by whatever provisions it.
+# Without it the node is never initialized and gets no load balancer traffic.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
