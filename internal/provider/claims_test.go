@@ -156,3 +156,78 @@ func TestNodesComeFromTheInformer(t *testing.T) {
 	}
 	wantRefused(t, p, second, "second", "holder")
 }
+
+// A Node whose own fields name no single instance is left out, and the
+// other nodes are still members.
+func TestAnUnusableNodeDoesNotStopTheLoadBalancers(t *testing.T) {
+	for what, bad := range map[string]func(w *lbWorld) *v1.Node{
+		"a provider ID that doesn't parse": func(*lbWorld) *v1.Node { return node("bogus", "bogus://x") },
+		"addresses of two cluster instances": func(w *lbWorld) *v1.Node {
+			w.f.PutInstance(instance(az1, "i-twin", [2]string{"10.0.0.1", ""}))
+			return node("ambiguous", "", "10.0.0.1")
+		},
+	} {
+		t.Run(what, func(t *testing.T) {
+			w := newLBWorld(t)
+			good := w.node("good", az1, "subnet-a")
+			rogue := bad(w)
+			members, err := w.p.members(context.Background(), []*v1.Node{rogue, good})
+			if err != nil || len(members) != 1 || members[0].node != "good" {
+				t.Fatalf("members = %v, %v, want good alone", members, err)
+			}
+			if _, err := w.p.InstanceMetadata(context.Background(), rogue); !errors.Is(err, errUnusableNode) {
+				t.Errorf("InstanceMetadata: %v, want %v", err, errUnusableNode)
+			}
+		})
+	}
+}
+
+// An instance outside the cluster with a cluster node's address, such as
+// one in another VPC, doesn't make that node's address ambiguous.
+func TestAnotherInstanceWithANodesAddressIsNoSecondMatch(t *testing.T) {
+	w := newLBWorld(t)
+	w.node("good", az1, "subnet-a")
+	other := instance(az1, "i-elsewhere", [2]string{"10.0.0.1", ""})
+	other.Tags = nil
+	w.f.PutInstance(other)
+	n := node("worker", "", "10.0.0.1")
+	md, err := w.p.InstanceMetadata(context.Background(), n)
+	if err != nil || md.ProviderID != "origincloud://"+instanceName(az1, "i-good") {
+		t.Fatalf("InstanceMetadata = %v, %v, want the cluster's instance", md, err)
+	}
+}
+
+// When every node is refused for the missing tag, the load balancers keep
+// their members, and the sync fails with what to do.
+func TestNoTaggedNodeKeepsTheMembers(t *testing.T) {
+	w := newLBWorld(t)
+	good := w.node("good", az1, "subnet-a")
+	w.ensure(service("uid-1", tcp("http", 80, 30080)), good)
+
+	inst := w.f.Instance(instanceName(az1, "i-good"))
+	delete(inst.Tags, TagCluster)
+	w.f.PutInstance(inst)
+	_, err := w.p.EnsureLoadBalancer(context.Background(), cluster, service("uid-1", tcp("http", 80, 30080)), []*v1.Node{good})
+	if !errors.Is(err, errNotClusterInstance) || !strings.Contains(err.Error(), TagCluster+"="+cluster) {
+		t.Fatalf("EnsureLoadBalancer: %v, want a refusal naming the tag", err)
+	}
+	if got := w.instanceTags("good", az1)[TagLBMember]; got != cluster {
+		t.Errorf("the member tag was taken off: %q", got)
+	}
+}
+
+// Taking a member off keeps the instance's other tags, the cluster's first.
+func TestTakingAMemberOffKeepsTheOtherTags(t *testing.T) {
+	w := newLBWorld(t)
+	a := w.node("a", az1, "subnet-a")
+	b := w.node("b", az1, "subnet-a")
+	svc := service("uid-1", tcp("http", 80, 30080))
+	w.ensure(svc, a, b)
+	if err := w.p.UpdateLoadBalancer(context.Background(), cluster, svc, []*v1.Node{a}); err != nil {
+		t.Fatal(err)
+	}
+	tags := w.instanceTags("b", az1)
+	if tags[TagLBMember] != "" || tags[TagCluster] != cluster || tags["team"] != "web" {
+		t.Errorf("tags of the node taken off: %v", tags)
+	}
+}

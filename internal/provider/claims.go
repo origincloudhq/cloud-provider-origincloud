@@ -59,7 +59,11 @@ func (p *Provider) checkClaim(node *v1.Node, name InstanceName) error {
 		return fmt.Errorf("node %s: listing the cluster's Nodes: %w", node.GetName(), err)
 	}
 	for _, other := range others {
-		if other.GetName() == node.GetName() || other.Spec.ProviderID != name.ProviderID() {
+		if other.GetName() == node.GetName() || other.Spec.ProviderID == "" {
+			continue
+		}
+		// Compared parsed, as members compares instances by name.
+		if held, err := ParseProviderID(other.Spec.ProviderID); err != nil || held != name {
 			continue
 		}
 		if node.Spec.ProviderID == "" || byAge(other, node) < 0 {

@@ -213,9 +213,13 @@ type member struct {
 // labeled node.kubernetes.io/exclude-from-external-load-balancers, those
 // whose instance is gone and those instanceOf refuses: one such node must not
 // stop every Service. Of several nodes found on one instance, the one created
-// first is the member.
+// first is the member. When no node is left and some were left out for an
+// instance without the cluster's tag, it is an error, and the load balancers
+// keep the members they have: the tag is likely missing from every instance,
+// as on a cluster that hasn't tagged them yet.
 func (p *Provider) members(ctx context.Context, nodes []*v1.Node) ([]member, error) {
 	var members []member
+	var untagged []string
 	taken := map[string]string{}
 	for _, node := range slices.SortedFunc(slices.Values(nodes), byAge) {
 		if _, excluded := node.Labels[v1.LabelNodeExcludeBalancers]; excluded {
@@ -226,7 +230,10 @@ func (p *Provider) members(ctx context.Context, nodes []*v1.Node) ([]member, err
 			klog.InfoS("Leaving out a node whose instance is gone", "node", node.GetName(), "err", err)
 			continue
 		}
-		if errors.Is(err, errForeignProject) || errors.Is(err, errNotClusterInstance) || errors.Is(err, errInstanceClaimed) {
+		if errors.Is(err, errNotClusterInstance) {
+			untagged = append(untagged, node.GetName())
+		}
+		if errors.Is(err, errForeignProject) || errors.Is(err, errNotClusterInstance) || errors.Is(err, errInstanceClaimed) || errors.Is(err, errUnusableNode) {
 			klog.ErrorS(err, "Leaving out a node", "node", node.GetName())
 			continue
 		}
@@ -240,6 +247,9 @@ func (p *Provider) members(ctx context.Context, nodes []*v1.Node) ([]member, err
 		}
 		taken[inst.GetName()] = node.GetName()
 		members = append(members, member{node: node.GetName(), inst: inst, name: name})
+	}
+	if len(members) == 0 && len(untagged) > 0 {
+		return nil, fmt.Errorf("%w: no node's instance carries the tag %s=%s (nodes %s): tag the cluster's instances; the load balancers keep their members until then", errNotClusterInstance, TagCluster, p.clusterName, strings.Join(untagged, ", "))
 	}
 	slices.SortFunc(members, func(a, b member) int { return strings.Compare(a.node, b.node) })
 	return members, nil

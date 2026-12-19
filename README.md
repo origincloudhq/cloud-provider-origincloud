@@ -79,6 +79,11 @@ the node, with `/healthz` for the liveness probe.
   origin compute update-instance --instance "${instance}" \
     --tag ccm.origincloud.eu/cluster=my-cluster
   ```
+
+  **Upgrading from a release without this check:** tag every node's
+  instance first. An untagged node is left out of the load balancers. If
+  every node is untagged, the load balancers keep their members, and each
+  Service's sync fails until the instances are tagged.
 - **The nodes' service account.** The cloud controller manager
   authenticates as the service account of the instance it runs on (see
   [Credentials](#credentials)). Bind `roles/compute.cloud-controller` on the
@@ -313,8 +318,20 @@ controllers then ask the provider about each node.
     refused. A `Node` left over from a renamed instance holds it too, until
     you delete it.
 
+  - A `Node` whose provider ID doesn't parse, or whose addresses match more
+    than one of the cluster's instances, is refused too. An instance
+    without the tag doesn't count as a match.
+
   A refused `Node` is neither initialized nor deleted, load balancers leave
-  it out, and the cloud controller manager logs why.
+  it out, and the cloud controller manager logs why. When every node is
+  refused for the missing tag, the load balancers keep the members they
+  have and each Service's sync fails, naming the tag.
+
+  Which `Node` holds an instance isn't bound to the kubelet that runs on
+  it. A kubelet that registers a `Node` naming a tagged instance before
+  that instance's own node is initialized holds the instance. The real
+  node is then refused, and the error names both. Delete the `Node` that
+  isn't the instance.
 - **Finding a node's instance**: by its provider ID once it has one. A node
   without one, which the node controller is about to initialize, is found
   among the project's instances, in every zone that holds instances:
