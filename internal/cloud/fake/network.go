@@ -248,6 +248,14 @@ func (c *Cloud) PutSubnet(s *networkv1beta1.Subnet) {
 	c.subnets[s.GetName()] = proto.Clone(s).(*networkv1beta1.Subnet)
 }
 
+// PutVpc stores v as it is, by its name,
+// `projects/{project}/regions/{region}/vpcs/{vpc}`.
+func (c *Cloud) PutVpc(v *networkv1beta1.Vpc) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.vpcs[v.GetName()] = proto.Clone(v).(*networkv1beta1.Vpc)
+}
+
 // PutNetworkInterface stores n as it is, by its name,
 // `projects/{project}/zones/{zone}/networkInterfaces/{network_interface}`.
 func (c *Cloud) PutNetworkInterface(n *networkv1beta1.NetworkInterface) {
@@ -370,6 +378,12 @@ type subnets struct{ c *Cloud }
 
 func (s subnets) GetSubnet(_ context.Context, req *networkv1beta1.GetSubnetRequest) (*networkv1beta1.Subnet, error) {
 	return get(s.c, "GetSubnet", "subnet", req.GetName(), s.c.subnets)
+}
+
+type vpcs struct{ c *Cloud }
+
+func (v vpcs) GetVpc(_ context.Context, req *networkv1beta1.GetVpcRequest) (*networkv1beta1.Vpc, error) {
+	return get(v.c, "GetVpc", "VPC", req.GetName(), v.c.vpcs)
 }
 
 type nics struct{ c *Cloud }

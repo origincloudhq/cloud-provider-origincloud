@@ -50,6 +50,16 @@ func subnetName(zone, id string) string {
 	return "projects/" + project + "/zones/" + zone + "/subnets/" + id
 }
 
+const (
+	vpcRange       = "10.0.0.0/16"
+	testClusterUID = "11111111-2222-3333-4444-555555555555"
+)
+
+// clusterUID is an Identity of one UID.
+type clusterUID string
+
+func (u clusterUID) ClusterUID(context.Context) (string, error) { return string(u), nil }
+
 // lbWorld is a provider over a fake with subnets subnet-a and subnet-a2 in
 // az1 and subnet-b in az2, all in vpc-1.
 type lbWorld struct {
@@ -63,13 +73,14 @@ func newLBWorld(t *testing.T) *lbWorld {
 	t.Helper()
 	f := fake.New()
 	svcs := &services{}
-	p, err := New(Config{Cloud: f.Cloud(), Project: project, ClusterName: cluster, Services: svcs, Nodes: &nodeList{}})
+	p, err := New(Config{Cloud: f.Cloud(), Project: project, ClusterName: cluster, Services: svcs, Nodes: &nodeList{}, Identity: clusterUID(testClusterUID)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, s := range [][2]string{{az1, "subnet-a"}, {az1, "subnet-a2"}, {az2, "subnet-b"}} {
 		f.PutSubnet(&networkv1beta1.Subnet{Name: subnetName(s[0], s[1]), Vpc: vpc})
 	}
+	f.PutVpc(&networkv1beta1.Vpc{Name: relativeName(vpc), Ipv4CidrBlock: vpcRange})
 	return &lbWorld{t: t, p: p, f: f, svc: svcs}
 }
 

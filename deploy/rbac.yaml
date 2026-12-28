@@ -36,6 +36,12 @@ rules:
   - apiGroups: [""]
     resources: ["services/status"]
     verbs: ["patch", "update"]
+  # The UID of kube-system tells this cluster's node security group rules
+  # from another cluster's.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["kube-system"]
+    verbs: ["get"]
   # Events on Services (ZoneWithoutLoadBalancerPart, LoadBalancerImmutable,
   # SyncLoadBalancerFailed, ...) and on Nodes, in either events API.
   - apiGroups: ["", "events.k8s.io"]

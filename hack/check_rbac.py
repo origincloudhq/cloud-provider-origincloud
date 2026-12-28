@@ -10,7 +10,8 @@ rules grant every permission in REQUIRED: cluster-wide ones through a
 ClusterRoleBinding, namespaced ones (the leader-election lease) in the
 Deployment's namespace or cluster-wide.
 
-A rule with "*" for its group, resource or verb grants all of them. Exits 1
+A rule with "*" for its group, resource or verb grants all of them. A rule
+with resourceNames grants a permission only where REQUIRED names one of them. Exits 1
 when a permission is missing, 0 otherwise.
 """
 
@@ -20,8 +21,9 @@ import yaml
 
 DEPLOYMENT = "origincloud-cloud-controller-manager"
 
-# (API group, resource, verbs, scope), and why. "cluster" is granted only
-# through a ClusterRoleBinding; "namespace" in the Deployment's namespace.
+# (API group, resource, verbs, scope), why, and the object's name when the
+# permission is needed for one only. "cluster" is granted only through a
+# ClusterRoleBinding; "namespace" in the Deployment's namespace.
 REQUIRED = [
     ("", "nodes", ["get", "list", "watch", "update", "patch", "delete"], "cluster",
      "cloud-node initializes nodes; cloud-node-lifecycle deletes and taints them"),
@@ -33,17 +35,20 @@ REQUIRED = [
     ("", "events", ["create", "patch"], "cluster", "Warning events on Services"),
     ("coordination.k8s.io", "leases", ["get", "create", "update"], "namespace",
      "leader election"),
+    ("", "namespaces", ["get"], "cluster",
+     "the cluster's UID, in the node security group rules", "kube-system"),
 ]
 
 
-def grants(rules, group, resource, verb):
+def grants(rules, group, resource, verb, name=None):
     for rule in rules or []:
         if not isinstance(rule, dict):
             continue
         groups = rule.get("apiGroups") or []
         resources = rule.get("resources") or []
         verbs = rule.get("verbs") or []
-        if rule.get("resourceNames"):
+        names = rule.get("resourceNames")
+        if names and name not in names:
             continue  # granted for some objects only
         if (group in groups or "*" in groups) and (resource in resources or "*" in resources) \
                 and (verb in verbs or "*" in verbs):
@@ -104,9 +109,9 @@ def check(docs):
             namespace_rules.extend(rules)
 
     problems = []
-    for group, resource, verbs, scope, why in REQUIRED:
+    for group, resource, verbs, scope, why, *name in REQUIRED:
         available = cluster_rules + (namespace_rules if scope == "namespace" else [])
-        missing = [v for v in verbs if not grants(available, group, resource, v)]
+        missing = [v for v in verbs if not grants(available, group, resource, v, *name)]
         if missing:
             where = "cluster-wide" if scope == "cluster" else f"in namespace {namespace}"
             qualified = f"{resource}.{group}" if group else resource

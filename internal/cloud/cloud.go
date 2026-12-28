@@ -1,8 +1,8 @@
 // Package cloud is the cloud controller manager's view of the Origin Cloud
 // API: the calls it makes on compute instances, network load balancers,
-// target groups, floating IPs, subnets, network interfaces and zones, as
-// interfaces the provider depends on, and their implementation over
-// go.origincloud.eu/sdk.
+// target groups, floating IPs, subnets, VPCs, network interfaces, security
+// group rules and zones, as interfaces the provider depends on, and their
+// implementation over go.origincloud.eu/sdk.
 package cloud
 
 import (
@@ -81,9 +81,23 @@ type Subnets interface {
 	GetSubnet(ctx context.Context, req *networkv1beta1.GetSubnetRequest) (*networkv1beta1.Subnet, error)
 }
 
+// VPCs are read for their address range.
+type VPCs interface {
+	GetVpc(ctx context.Context, req *networkv1beta1.GetVpcRequest) (*networkv1beta1.Vpc, error)
+}
+
 // NetworkInterfaces are read for their subnet.
 type NetworkInterfaces interface {
 	GetNetworkInterface(ctx context.Context, req *networkv1beta1.GetNetworkInterfaceRequest) (*networkv1beta1.NetworkInterface, error)
+}
+
+// SecurityGroupRules are a security group's rules, which are created and
+// deleted, never changed.
+type SecurityGroupRules interface {
+	// AllSecurityGroupRules lists the rules of one group, every page.
+	AllSecurityGroupRules(ctx context.Context, req *networkv1beta1.ListSecurityGroupRulesRequest) iter.Seq2[*networkv1beta1.SecurityGroupRule, error]
+	CreateSecurityGroupRule(ctx context.Context, req *networkv1beta1.CreateSecurityGroupRuleRequest) (Operation[*networkv1beta1.SecurityGroupRule], error)
+	DeleteSecurityGroupRule(ctx context.Context, req *networkv1beta1.DeleteSecurityGroupRuleRequest) (Operation[*emptypb.Empty], error)
 }
 
 // Zones are the platform's zones, a catalog every caller may read.
@@ -99,21 +113,26 @@ type Cloud struct {
 	Listeners         Listeners
 	TargetGroups      TargetGroups
 	Subnets           Subnets
+	VPCs              VPCs
 	NetworkInterfaces NetworkInterfaces
 	Zones             Zones
+	// SecurityGroupRules are those of the node security groups.
+	SecurityGroupRules SecurityGroupRules
 }
 
 // New returns the Cloud of client, which calls the public REST API.
 func New(client *core.Client) Cloud {
 	return Cloud{
-		Instances:         instances{computev1beta1.NewInstanceClient(client)},
-		FloatingIPs:       floatingIPs{networkv1beta1.NewFloatingIpClient(client)},
-		LoadBalancers:     loadBalancers{networkv1beta1.NewNetworkLoadBalancerClient(client)},
-		Listeners:         listeners{networkv1beta1.NewListenerClient(client)},
-		TargetGroups:      targetGroups{networkv1beta1.NewTargetGroupClient(client)},
-		Subnets:           networkv1beta1.NewSubnetClient(client),
-		NetworkInterfaces: networkv1beta1.NewNetworkInterfaceClient(client),
-		Zones:             locationv1beta1.NewLocationClient(client),
+		Instances:          instances{computev1beta1.NewInstanceClient(client)},
+		FloatingIPs:        floatingIPs{networkv1beta1.NewFloatingIpClient(client)},
+		LoadBalancers:      loadBalancers{networkv1beta1.NewNetworkLoadBalancerClient(client)},
+		Listeners:          listeners{networkv1beta1.NewListenerClient(client)},
+		TargetGroups:       targetGroups{networkv1beta1.NewTargetGroupClient(client)},
+		Subnets:            networkv1beta1.NewSubnetClient(client),
+		VPCs:               networkv1beta1.NewVpcClient(client),
+		NetworkInterfaces:  networkv1beta1.NewNetworkInterfaceClient(client),
+		Zones:              locationv1beta1.NewLocationClient(client),
+		SecurityGroupRules: securityGroupRules{networkv1beta1.NewSecurityGroupRuleClient(client)},
 	}
 }
 
@@ -188,4 +207,16 @@ func (c targetGroups) UpdateTargetGroup(ctx context.Context, req *networkv1beta1
 
 func (c targetGroups) DeleteTargetGroup(ctx context.Context, req *networkv1beta1.DeleteTargetGroupRequest) (Operation[*emptypb.Empty], error) {
 	return operation(c.TargetGroupClient.DeleteTargetGroup(ctx, req))
+}
+
+type securityGroupRules struct {
+	*networkv1beta1.SecurityGroupRuleClient
+}
+
+func (c securityGroupRules) CreateSecurityGroupRule(ctx context.Context, req *networkv1beta1.CreateSecurityGroupRuleRequest) (Operation[*networkv1beta1.SecurityGroupRule], error) {
+	return operation(c.SecurityGroupRuleClient.CreateSecurityGroupRule(ctx, req))
+}
+
+func (c securityGroupRules) DeleteSecurityGroupRule(ctx context.Context, req *networkv1beta1.DeleteSecurityGroupRuleRequest) (Operation[*emptypb.Empty], error) {
+	return operation(c.SecurityGroupRuleClient.DeleteSecurityGroupRule(ctx, req))
 }

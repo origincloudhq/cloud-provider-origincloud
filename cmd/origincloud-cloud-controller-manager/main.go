@@ -7,6 +7,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -45,6 +46,10 @@ type settings struct {
 	region      string
 	credentials string
 	tokenFile   string
+	// nodeGroups is --node-security-groups, a comma-separated list.
+	nodeGroups string
+	// nodePorts is --node-port-range.
+	nodePorts string
 	// clusterName is Kubernetes' --cluster-name, which tags what the
 	// provider creates; cloudInitializer takes it from the shared config.
 	clusterName string
@@ -82,6 +87,20 @@ func addFlags(fs *pflag.FlagSet, s *settings) {
 	fs.StringVar(&s.region, "region", os.Getenv("ORIGINCLOUD_REGION"), "the region whose API to call (default $ORIGINCLOUD_REGION; empty, the regionless one)")
 	fs.StringVar(&s.credentials, "credentials", credentialsMetadata, "where the Origin Cloud credential comes from: metadata, the service account of the instance the cloud controller manager runs on, or federated-token-file, the workload service account the token in --federated-token-file is exchanged for")
 	fs.StringVar(&s.tokenFile, "federated-token-file", "", "with --credentials=federated-token-file, the file holding the Kubernetes service account token to exchange, read again at every exchange (default $ORIGINCLOUD_OIDC_TOKEN_FILE)")
+	fs.StringVar(&s.nodeGroups, "node-security-groups", os.Getenv("ORIGINCLOUD_NODE_SECURITY_GROUPS"), "the security groups of the nodes, as comma-separated full names, to keep ingress rules in that admit each LoadBalancer Service's clients on its NodePorts (default $ORIGINCLOUD_NODE_SECURITY_GROUPS; empty, no security group is changed)")
+	fs.StringVar(&s.nodePorts, "node-port-range", cmp.Or(os.Getenv("ORIGINCLOUD_NODE_PORT_RANGE"), provider.DefaultNodePortRange), "with --node-security-groups, the NodePorts they may be opened on, as <first>-<last>; a Service with a NodePort outside it is refused (default $ORIGINCLOUD_NODE_PORT_RANGE, else the API server's default range)")
+}
+
+// splitList returns the entries of a comma-separated list, without the
+// spaces around them and without empty ones.
+func splitList(list string) []string {
+	var entries []string
+	for entry := range strings.SplitSeq(list, ",") {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			entries = append(entries, entry)
+		}
+	}
+	return entries
 }
 
 // cloudInitializer initializes the provider. It refuses to start with a
@@ -132,7 +151,7 @@ func newProvider(ctx context.Context, s *settings, cloudConfig io.Reader) (cloud
 	if err != nil {
 		return nil, err
 	}
-	p, err := provider.New(provider.Config{Cloud: cloud.New(client), Project: project, ClusterName: s.clusterName})
+	p, err := provider.New(provider.Config{Cloud: cloud.New(client), Project: project, ClusterName: s.clusterName, NodeSecurityGroups: splitList(s.nodeGroups), NodePortRange: s.nodePorts})
 	if err != nil {
 		return nil, err
 	}

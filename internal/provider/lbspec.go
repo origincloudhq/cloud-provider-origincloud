@@ -116,6 +116,9 @@ type lbSpec struct {
 	// by zone; nil when it names none.
 	floatingIPs map[string]string
 	ports       []portSpec
+	// sources are the source ranges the node rules admit, sorted; nil when the
+	// Service names none or the provider keeps no rules.
+	sources []string
 }
 
 // portSpec is one Service port: a listener and its target group.
@@ -166,10 +169,13 @@ func (p portSpec) targetGroupProtocol() networkv1beta1.TargetGroup_Protocol {
 }
 
 // parseService reads what svc asks of its load balancer. A Service the
-// provider doesn't serve is a *refusedError.
-func parseService(cluster string, svc *v1.Service) (*lbSpec, error) {
-	if len(svc.Spec.LoadBalancerSourceRanges) > 0 || strings.TrimSpace(svc.Annotations[annotationSourceRanges]) != "" {
-		return nil, &refusedError{"loadBalancerSourceRanges are not supported yet, and the load balancer would admit every client"}
+// provider doesn't serve is a *refusedError. openPorts is the range of
+// NodePorts the node rules may open, nil when the provider keeps none: only
+// with node rules are source ranges served, and only then must every NodePort
+// be in the range.
+func parseService(cluster string, svc *v1.Service, openPorts *nodePortRange) (*lbSpec, error) {
+	if openPorts == nil && (len(svc.Spec.LoadBalancerSourceRanges) > 0 || strings.TrimSpace(svc.Annotations[annotationSourceRanges]) != "") {
+		return nil, &refusedError{"loadBalancerSourceRanges are not supported without --node-security-groups, and the load balancer would admit every client"}
 	}
 	if svc.Spec.LoadBalancerIP != "" {
 		return nil, &refusedError{"spec.loadBalancerIP is not supported; name existing floating IPs with the annotation " + AnnotationFloatingIPs + " instead"}
@@ -182,6 +188,13 @@ func parseService(cluster string, svc *v1.Service) (*lbSpec, error) {
 	}
 	if svc.UID == "" {
 		return nil, fmt.Errorf("the Service %s/%s has no UID", svc.Namespace, svc.Name)
+	}
+	if openPorts != nil {
+		sources, err := sourceRanges(svc)
+		if err != nil {
+			return nil, err
+		}
+		spec.sources = sources
 	}
 	if v, ok := svc.Annotations[AnnotationInternal]; ok {
 		internal, err := strconv.ParseBool(v)
@@ -227,6 +240,9 @@ func parseService(cluster string, svc *v1.Service) (*lbSpec, error) {
 		}
 		if sp.NodePort == 0 {
 			return nil, &refusedError{fmt.Sprintf("port %s has no NodePort; the load balancer forwards to NodePorts, so leave allocateLoadBalancerNodePorts on", p.label)}
+		}
+		if openPorts != nil && !openPorts.contains(sp.NodePort) {
+			return nil, &refusedError{fmt.Sprintf("port %s has NodePort %d, outside --node-port-range %s, the NodePorts the node security groups may be opened on", p.label, sp.NodePort, openPorts)}
 		}
 		p.key = p.listenerProtocol().String() + "-" + strconv.Itoa(int(sp.Port))
 		switch {

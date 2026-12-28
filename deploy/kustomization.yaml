@@ -27,11 +27,19 @@ resources:
 #   names. Required: empty, the cloud controller manager refuses to start.
 # - ORIGINCLOUD_REGION is the region whose API to call. Optional: empty, the
 #   API's regionless endpoint is used.
+# - ORIGINCLOUD_NODE_SECURITY_GROUPS names the nodes' security groups, as
+#   comma-separated full names, to keep NodePort ingress rules in. Optional:
+#   empty, no security group is changed.
+# - ORIGINCLOUD_NODE_PORT_RANGE is the NodePorts those groups may be opened
+#   on, <first>-<last>. Optional: empty, the API server's default range,
+#   30000-32767. Set it when the cluster's --service-node-port-range differs.
 configMapGenerator:
   - name: origincloud-cloud-controller-manager
     literals:
       - CLUSTER_NAME=
       - ORIGINCLOUD_REGION=
+      - ORIGINCLOUD_NODE_SECURITY_GROUPS=
+      - ORIGINCLOUD_NODE_PORT_RANGE=
 
 labels:
   - pairs:

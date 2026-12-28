@@ -32,10 +32,13 @@ type Cloud struct {
 	instances     map[string]*computev1beta1.Instance
 	floatingIPs   map[string]*networkv1beta1.FloatingIp
 	subnets       map[string]*networkv1beta1.Subnet
+	vpcs          map[string]*networkv1beta1.Vpc
 	nics          map[string]*networkv1beta1.NetworkInterface
 	loadBalancers map[string]*networkv1beta1.NetworkLoadBalancer
 	listeners     map[string]*networkv1beta1.Listener
 	targetGroups  map[string]*networkv1beta1.TargetGroup
+	groups        map[string]bool
+	rules         map[string]*networkv1beta1.SecurityGroupRule
 	requests      map[string]*request
 	ids           int
 
@@ -78,11 +81,14 @@ func New() *Cloud {
 		instances:     map[string]*computev1beta1.Instance{},
 		floatingIPs:   map[string]*networkv1beta1.FloatingIp{},
 		subnets:       map[string]*networkv1beta1.Subnet{},
+		vpcs:          map[string]*networkv1beta1.Vpc{},
 		nics:          map[string]*networkv1beta1.NetworkInterface{},
 		loadBalancers: map[string]*networkv1beta1.NetworkLoadBalancer{},
 		listeners:     map[string]*networkv1beta1.Listener{},
 		targetGroups:  map[string]*networkv1beta1.TargetGroup{},
 		requests:      map[string]*request{},
+		groups:        map[string]bool{},
+		rules:         map[string]*networkv1beta1.SecurityGroupRule{},
 		Calls:         map[string]int{},
 	}
 }
@@ -90,14 +96,16 @@ func New() *Cloud {
 // Cloud returns the fake as the provider's cloud.Cloud.
 func (c *Cloud) Cloud() cloud.Cloud {
 	return cloud.Cloud{
-		Instances:         instances{c},
-		FloatingIPs:       floatingIPs{c},
-		LoadBalancers:     loadBalancers{c},
-		Listeners:         listeners{c},
-		TargetGroups:      targetGroups{c},
-		Subnets:           subnets{c},
-		NetworkInterfaces: nics{c},
-		Zones:             zones{c},
+		SecurityGroupRules: securityGroupRules{c},
+		Instances:          instances{c},
+		FloatingIPs:        floatingIPs{c},
+		LoadBalancers:      loadBalancers{c},
+		Listeners:          listeners{c},
+		TargetGroups:       targetGroups{c},
+		Subnets:            subnets{c},
+		VPCs:               vpcs{c},
+		NetworkInterfaces:  nics{c},
+		Zones:              zones{c},
 	}
 }
 
