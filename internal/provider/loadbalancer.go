@@ -63,7 +63,7 @@ func (p *Provider) EnsureLoadBalancer(ctx context.Context, clusterName string, s
 	if err := ValidClusterName(clusterName); err != nil {
 		return nil, err
 	}
-	spec, err := parseService(clusterName, svc, len(p.nodeGroups) > 0)
+	spec, err := parseService(clusterName, svc, p.openPorts())
 	if refused := (*refusedError)(nil); errors.As(err, &refused) {
 		return nil, p.refuse(ctx, clusterName, svc, refused)
 	}
@@ -73,7 +73,7 @@ func (p *Provider) EnsureLoadBalancer(ctx context.Context, clusterName string, s
 	// The rules go first, so that narrowed source ranges apply even while
 	// the load balancer fails; and their failure doesn't keep it from being
 	// brought up.
-	rulesErr := p.syncNodeRules(ctx, clusterName, svc, spec)
+	rulesErr := p.syncNodeRules(ctx, clusterName, svc, spec, nodes)
 	status, err := p.ensureLoadBalancer(ctx, clusterName, svc, spec, nodes)
 	if rulesErr == nil {
 		return status, err
@@ -155,7 +155,7 @@ func (p *Provider) EnsureLoadBalancerDeleted(ctx context.Context, clusterName st
 	if err := ValidClusterName(clusterName); err != nil {
 		return err
 	}
-	rulesErr := p.syncNodeRules(ctx, clusterName, svc, nil)
+	rulesErr := p.syncNodeRules(ctx, clusterName, svc, nil, nil)
 	return errors.Join(rulesErr, p.deleteLoadBalancer(ctx, clusterName, svc))
 }
 
@@ -231,7 +231,7 @@ func (p *Provider) refuse(ctx context.Context, clusterName string, svc *v1.Servi
 	if err == nil && lb != nil {
 		err = p.deleteListeners(ctx, lb)
 	}
-	if err := errors.Join(err, p.syncNodeRules(ctx, clusterName, svc, nil)); err != nil {
+	if err := errors.Join(err, p.syncNodeRules(ctx, clusterName, svc, nil, nil)); err != nil {
 		return errors.Join(refused, err)
 	}
 	return refused

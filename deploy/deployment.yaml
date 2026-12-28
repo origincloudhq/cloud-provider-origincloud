@@ -107,6 +107,11 @@ spec:
                 configMapKeyRef:
                   name: origincloud-cloud-controller-manager
                   key: ORIGINCLOUD_NODE_SECURITY_GROUPS
+            - name: ORIGINCLOUD_NODE_PORT_RANGE
+              valueFrom:
+                configMapKeyRef:
+                  name: origincloud-cloud-controller-manager
+                  key: ORIGINCLOUD_NODE_PORT_RANGE
           ports:
             # Kubernetes' secure port for cloud controller managers, on the
             # node, with a self-signed certificate kept in memory: /healthz

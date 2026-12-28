@@ -12,6 +12,7 @@
 package provider
 
 import (
+	"cmp"
 	"fmt"
 	"time"
 
@@ -37,6 +38,12 @@ type Config struct {
 	// provider keeps ingress rules in that admit each LoadBalancer
 	// Service's clients on its NodePorts; none by default.
 	NodeSecurityGroups []string
+	// NodePortRange is `--node-port-range`, `<first>-<last>`, the NodePorts
+	// the node security groups may be opened on; DefaultNodePortRange when "".
+	NodePortRange string
+	// Identity tells this cluster from others, for the node rules; when nil,
+	// Initialize sets it up with the cluster's API.
+	Identity Identity
 	// Services tells a Service's owner what the provider did with it; when
 	// nil, Initialize sets it up with the cluster's API.
 	Services Services
@@ -61,6 +68,8 @@ type Provider struct {
 	clusterName string
 	// nodeGroups are the node security groups' relative names.
 	nodeGroups []string
+	nodePorts  nodePortRange
+	identity   Identity
 	zones      *zoneCache
 	services   Services
 	nodes      Nodes
@@ -79,7 +88,16 @@ func New(cfg Config) (*Provider, error) {
 	if err := ValidClusterName(cfg.ClusterName); err != nil {
 		return nil, err
 	}
-	nodeGroups, err := parseNodeSecurityGroups(cfg.NodeSecurityGroups)
+	nodeGroups, err := parseNodeSecurityGroups(cfg.NodeSecurityGroups, cfg.Project)
+	if err != nil {
+		return nil, err
+	}
+	if len(nodeGroups) > 0 {
+		if err := validRuleClusterName(cfg.ClusterName); err != nil {
+			return nil, err
+		}
+	}
+	nodePorts, err := parseNodePortRange(cmp.Or(cfg.NodePortRange, DefaultNodePortRange))
 	if err != nil {
 		return nil, err
 	}
@@ -92,19 +110,38 @@ func New(cfg Config) (*Provider, error) {
 		project:     cfg.Project,
 		clusterName: cfg.ClusterName,
 		nodeGroups:  nodeGroups,
+		nodePorts:   nodePorts,
+		identity:    cfg.Identity,
 		zones:       &zoneCache{api: cfg.Cloud.Zones, ttl: ttl},
 		services:    cfg.Services,
 		nodes:       cfg.Nodes,
 	}, nil
 }
 
-// Initialize starts no controller of its own. Unless the Config named
-// Services, it sets them up with the cluster's API: the load balancer part
-// records events on Services and sets their annotations.
+// Initialize starts no controller of its own. Unless the Config named them,
+// it sets up Services and Identity with the cluster's API: the load balancer
+// part records events on Services, sets their annotations and tells its node
+// rules from another cluster's by the cluster's UID.
 func (p *Provider) Initialize(clientBuilder cloudprovider.ControllerClientBuilder, stop <-chan struct{}) {
-	if p.services == nil {
-		p.services = newKubeServices(clientBuilder.ClientOrDie(ProviderName+"-cloud-provider"), stop)
+	if p.services != nil && p.identity != nil {
+		return
 	}
+	client := clientBuilder.ClientOrDie(ProviderName + "-cloud-provider")
+	if p.services == nil {
+		p.services = newKubeServices(client, stop)
+	}
+	if p.identity == nil {
+		p.identity = &kubeIdentity{client: client}
+	}
+}
+
+// openPorts is the range of NodePorts the node rules may open, or nil when
+// the provider keeps none.
+func (p *Provider) openPorts() *nodePortRange {
+	if len(p.nodeGroups) == 0 {
+		return nil
+	}
+	return &p.nodePorts
 }
 
 // LoadBalancer is the provider itself.

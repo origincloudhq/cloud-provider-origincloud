@@ -32,6 +32,7 @@ type Cloud struct {
 	instances     map[string]*computev1beta1.Instance
 	floatingIPs   map[string]*networkv1beta1.FloatingIp
 	subnets       map[string]*networkv1beta1.Subnet
+	vpcs          map[string]*networkv1beta1.Vpc
 	nics          map[string]*networkv1beta1.NetworkInterface
 	loadBalancers map[string]*networkv1beta1.NetworkLoadBalancer
 	listeners     map[string]*networkv1beta1.Listener
@@ -80,6 +81,7 @@ func New() *Cloud {
 		instances:     map[string]*computev1beta1.Instance{},
 		floatingIPs:   map[string]*networkv1beta1.FloatingIp{},
 		subnets:       map[string]*networkv1beta1.Subnet{},
+		vpcs:          map[string]*networkv1beta1.Vpc{},
 		nics:          map[string]*networkv1beta1.NetworkInterface{},
 		loadBalancers: map[string]*networkv1beta1.NetworkLoadBalancer{},
 		listeners:     map[string]*networkv1beta1.Listener{},
@@ -101,6 +103,7 @@ func (c *Cloud) Cloud() cloud.Cloud {
 		Listeners:          listeners{c},
 		TargetGroups:       targetGroups{c},
 		Subnets:            subnets{c},
+		VPCs:               vpcs{c},
 		NetworkInterfaces:  nics{c},
 		Zones:              zones{c},
 	}

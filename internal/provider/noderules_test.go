@@ -23,7 +23,7 @@ const (
 func newRulesWorld(t *testing.T) (*lbWorld, *v1.Node) {
 	t.Helper()
 	w := newLBWorld(t)
-	groups, err := parseNodeSecurityGroups([]string{networkHost + groupA, networkHost + groupB})
+	groups, err := parseNodeSecurityGroups([]string{networkHost + groupA, networkHost + groupB}, project)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestEnsureMakesARulePerGroupPortAndSource(t *testing.T) {
 		"UDP/31001 from 192.0.2.0/24", "UDP/31001 from 198.51.100.0/24")
 	for _, r := range w.f.SecurityGroupRules(groupA) {
 		key := map[int32]string{31000: "TCP-443", 31001: "UDP-53"}[r.GetFirstPort()]
-		want := `ccm.origincloud.eu cluster="` + cluster + `" service="` + svc.Namespace + "/" + svc.Name + `" port="` + key + `"`
+		want := `ccm.origincloud.eu cluster="` + cluster + `" uid="` + testClusterUID + `" service="` + svc.Namespace + "/" + svc.Name + `" port="` + key + `"`
 		if r.GetDescription() != want || r.GetDirection() != networkv1beta1.SecurityGroupRule_INGRESS || r.GetLastPort() != 0 {
 			t.Errorf("rule %v, want an ingress rule described %q", r, want)
 		}
@@ -133,7 +133,7 @@ func TestDeletingAServiceDeletesItsRulesAndNoOthers(t *testing.T) {
 	other := service("uid-2", tcp("https", 443, 32000))
 	other.Name = "other"
 
-	owner := nodeRuleOwner(cluster, svc)
+	owner := nodeRuleOwner(testClusterUID, cluster, svc)
 	rule := func(description string, direction networkv1beta1.SecurityGroupRule_Direction) *networkv1beta1.SecurityGroupRule {
 		return &networkv1beta1.SecurityGroupRule{
 			Direction: direction, Protocol: networkv1beta1.SecurityGroupRule_TCP, FirstPort: 31000,
@@ -146,7 +146,9 @@ func TestDeletingAServiceDeletesItsRulesAndNoOthers(t *testing.T) {
 		rule("Kubernetes NodePorts", ingress),
 		rule(owner+`"TCP-443" but edited`, ingress),
 		rule(owner+`"TCP-443"`, networkv1beta1.SecurityGroupRule_EGRESS),
-		rule(nodeRuleOwner("another-cluster", svc)+`"TCP-443"`, ingress),
+		rule(nodeRuleOwner(testClusterUID, "another-cluster", svc)+`"TCP-443"`, ingress),
+		// An exact copy of what another cluster of this name writes.
+		rule(nodeRuleOwner("99999999-2222-3333-4444-555555555555", cluster, svc)+`"TCP-443"`, ingress),
 	}
 	for _, r := range foreign {
 		w.f.PutSecurityGroupRule(groupA, r)
@@ -199,7 +201,7 @@ func TestAFailingGroupIsReportedAndRetried(t *testing.T) {
 	}
 
 	_, err := w.p.EnsureLoadBalancer(context.Background(), cluster, svc, []*v1.Node{n})
-	if !errors.Is(err, ErrPermissionDenied) || !strings.Contains(err.Error(), "network.security_group.update") ||
+	if !errors.Is(err, ErrPermissionDenied) || !strings.Contains(err.Error(), "roles/network.security-group-rule-manager") ||
 		strings.Contains(err.Error(), "roles/compute.cloud-controller") || strings.Contains(err.Error(), "provisioning") {
 		t.Errorf("err = %v, want a denial naming the security group permissions", err)
 	}
@@ -276,9 +278,197 @@ func TestWithoutNodeSecurityGroupsNoRuleIsRead(t *testing.T) {
 }
 
 func TestANodeSecurityGroupNeedsItsFullName(t *testing.T) {
-	for _, name := range []string{"sg-a", groupA, networkHost + "projects/p/zones/z/securityGroups/sg"} {
+	for _, name := range []string{"sg-a", groupA, networkHost + "projects/p/zones/z/securityGroups/sg",
+		networkHost + "projects/other-project/regions/eu-central1/securityGroups/sg"} {
 		if _, err := New(Config{Project: project, ClusterName: cluster, NodeSecurityGroups: []string{name}}); err == nil {
 			t.Errorf("%q accepted", name)
 		}
+	}
+}
+
+// ensureErr ensures svc's load balancer and returns the error.
+func (w *lbWorld) ensureErr(svc *v1.Service, nodes ...*v1.Node) error {
+	w.t.Helper()
+	_, err := w.p.EnsureLoadBalancer(context.Background(), cluster, svc, nodes)
+	w.checkWaited()
+	return err
+}
+
+func TestClustersOfOneNameLeaveEachOthersRulesAlone(t *testing.T) {
+	w, n := newRulesWorld(t)
+	other := *w.p
+	other.identity = clusterUID("99999999-2222-3333-4444-555555555555")
+
+	// The two clusters' Services have one namespace and name.
+	mine := service("uid-1", tcp("https", 443, 31000))
+	theirs := service("uid-2", tcp("https", 443, 32000))
+	w.ensure(mine, n)
+	if _, err := other.EnsureLoadBalancer(context.Background(), cluster, theirs, []*v1.Node{n}); err != nil {
+		t.Fatal(err)
+	}
+	w.wantRules("TCP/31000 from 0.0.0.0/0", "TCP/32000 from 0.0.0.0/0")
+	w.ensure(mine, n)
+	w.wantRules("TCP/31000 from 0.0.0.0/0", "TCP/32000 from 0.0.0.0/0")
+
+	w.delete(mine)
+	w.wantRules("TCP/32000 from 0.0.0.0/0")
+}
+
+func TestANodePortOutsideTheRangeIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		rng      string
+		nodePort int32
+		ok       bool
+	}{
+		{nodePort: 29999}, {nodePort: 30000, ok: true}, {nodePort: 32767, ok: true}, {nodePort: 32768},
+		{rng: "20000-20010", nodePort: 19999}, {rng: "20000-20010", nodePort: 20000, ok: true},
+		{rng: "20000-20010", nodePort: 20010, ok: true}, {rng: "20000-20010", nodePort: 20011},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tc.rng, tc.nodePort), func(t *testing.T) {
+			w, n := newRulesWorld(t)
+			if tc.rng != "" {
+				r, err := parseNodePortRange(tc.rng)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.p.nodePorts = r
+			}
+			svc := service("uid-1", tcp("https", 443, w.p.nodePorts.first))
+			w.ensure(svc, n)
+
+			svc.Spec.Ports = []v1.ServicePort{tcp("https", 443, tc.nodePort)}
+			err := w.ensureErr(svc, n)
+			if tc.ok {
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.wantRules(fmt.Sprintf("TCP/%d from 0.0.0.0/0", tc.nodePort))
+				return
+			}
+			var refused *refusedError
+			if !errors.As(err, &refused) || !strings.Contains(err.Error(), "--node-port-range") {
+				t.Errorf("err = %v, want a refusal naming --node-port-range", err)
+			}
+			w.wantRules()
+			if len(w.f.Listeners()) != 0 {
+				t.Error("the listeners stayed")
+			}
+		})
+	}
+}
+
+func TestTheNodePortRangeIsChecked(t *testing.T) {
+	for _, bad := range []string{"30000", "0-10", "20-10", "1-65536", "a-b", "-5"} {
+		if _, err := New(Config{Project: project, ClusterName: cluster, NodePortRange: bad}); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestWithoutSourceRangesTheSchemeSaysWhoIsAdmitted(t *testing.T) {
+	internal := func(svc *v1.Service) *v1.Service {
+		svc.Annotations[AnnotationInternal] = "true"
+		return svc
+	}
+	t.Run("internet-facing", func(t *testing.T) {
+		w, n := newRulesWorld(t)
+		w.ensure(service("uid-1", tcp("https", 443, 31000)), n)
+		w.wantRules("TCP/31000 from 0.0.0.0/0")
+	})
+	t.Run("internal", func(t *testing.T) {
+		w, n := newRulesWorld(t)
+		svc := internal(service("uid-1", tcp("https", 443, 31000)))
+		w.ensure(svc, n)
+		w.wantRules("TCP/31000 from " + vpcRange)
+
+		// The load balancer stays internal, whatever the Service asks later.
+		delete(svc.Annotations, AnnotationInternal)
+		w.ensure(svc, n)
+		w.wantRules("TCP/31000 from " + vpcRange)
+	})
+	t.Run("internal in named subnets", func(t *testing.T) {
+		w, n := newRulesWorld(t)
+		svc := internal(service("uid-1", tcp("https", 443, 31000)))
+		svc.Annotations[AnnotationSubnets] = networkHost + subnetName(az1, "subnet-a2")
+		w.ensure(svc, n)
+		w.wantRules("TCP/31000 from " + vpcRange)
+	})
+	t.Run("internet-facing stays so", func(t *testing.T) {
+		w, n := newRulesWorld(t)
+		svc := service("uid-1", tcp("https", 443, 31000))
+		w.ensure(svc, n)
+		w.ensure(internal(svc), n)
+		w.wantRules("TCP/31000 from 0.0.0.0/0")
+	})
+	t.Run("VPC not readable", func(t *testing.T) {
+		w, n := newRulesWorld(t)
+		w.f.Fail = func(kind string) error {
+			if kind == "GetVpc" {
+				return fake.APIError("FORBIDDEN", "no")
+			}
+			return nil
+		}
+		err := w.ensureErr(internal(service("uid-1", tcp("https", 443, 31000))), n)
+		if !errors.Is(err, ErrPermissionDenied) || !strings.Contains(err.Error(), "network.vpc.get") {
+			t.Errorf("err = %v, want a denial naming network.vpc.get", err)
+		}
+		w.wantRules()
+	})
+}
+
+func TestACreateThatFailsKeepsTheOldRule(t *testing.T) {
+	w, n := newRulesWorld(t)
+	svc := service("uid-1", tcp("https", 443, 31000))
+	w.ensure(svc, n)
+
+	w.f.Fail = func(kind string) error {
+		if kind == "CreateSecurityGroupRule" {
+			return fake.APIError("FAILED_PRECONDITION", "the group is full")
+		}
+		return nil
+	}
+	svc.Spec.Ports = []v1.ServicePort{tcp("https", 443, 31001)}
+	if err := w.ensureErr(svc, n); err == nil {
+		t.Fatal("no error")
+	}
+	w.wantRules("TCP/31000 from 0.0.0.0/0")
+
+	w.f.Fail = nil
+	w.ensure(svc, n)
+	w.wantRules("TCP/31001 from 0.0.0.0/0")
+}
+
+func TestADescriptionStaysShortAndTellsServicesApart(t *testing.T) {
+	long := strings.Repeat("n", 63)
+	a, b := service("uid-1"), service("uid-2")
+	a.Namespace, a.Name = long, long[:62]+"a"
+	b.Namespace, b.Name = long, long[:62]+"b"
+	// The longest cluster name New takes.
+	name := "c"
+	for validRuleClusterName(name+"c") == nil {
+		name += "c"
+	}
+	owners := map[string]bool{}
+	for _, svc := range []*v1.Service{a, b} {
+		owner := nodeRuleOwner(testClusterUID, name, svc)
+		owners[owner] = true
+		description := owner + `"UDP-65535"`
+		if len(description) > maxDescription {
+			t.Errorf("%d characters: %s", len(description), description)
+		}
+		if !ownsNodeRule(&networkv1beta1.SecurityGroupRule{Direction: networkv1beta1.SecurityGroupRule_INGRESS, Description: description}, owner) {
+			t.Errorf("not owned: %s", description)
+		}
+	}
+	if len(owners) != 2 {
+		t.Error("two Services share a description")
+	}
+
+	groups := []string{networkHost + groupA}
+	if _, err := New(Config{Project: project, ClusterName: name + "c", NodeSecurityGroups: groups}); err == nil {
+		t.Error("a cluster name too long for a description is accepted")
+	}
+	if _, err := New(Config{Project: project, ClusterName: name + "c"}); err != nil {
+		t.Errorf("without node security groups: %v", err)
 	}
 }

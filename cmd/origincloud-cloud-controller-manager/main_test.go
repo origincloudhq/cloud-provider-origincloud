@@ -41,7 +41,7 @@ func TestTheProviderTakesNoCredentialFlag(t *testing.T) {
 			t.Errorf("flag --%s looks like it takes a credential: %s", f.Name, f.Usage)
 		}
 	})
-	if got := strings.Join(names, ","); got != "credentials,federated-token-file,node-security-groups,project,region" {
+	if got := strings.Join(names, ","); got != "credentials,federated-token-file,node-port-range,node-security-groups,project,region" {
 		t.Errorf("the provider's flags are %v: a new one needs this test's review", names)
 	}
 

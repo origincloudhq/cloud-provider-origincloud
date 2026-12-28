@@ -43,7 +43,7 @@ kubeadm:
 | Object | What it is |
 |---|---|
 | `Deployment` `origincloud-cloud-controller-manager` | One replica with leader election. It tolerates the `node.cloudprovider.kubernetes.io/uninitialized` taint, which every node carries until the cloud controller manager initializes it, and the control-plane taints. It prefers a control-plane node. |
-| `ConfigMap` `origincloud-cloud-controller-manager` | `CLUSTER_NAME`, which becomes `--cluster-name`, `ORIGINCLOUD_REGION` and `ORIGINCLOUD_NODE_SECURITY_GROUPS`, generated from the kustomization |
+| `ConfigMap` `origincloud-cloud-controller-manager` | `CLUSTER_NAME`, which becomes `--cluster-name`, `ORIGINCLOUD_REGION`, `ORIGINCLOUD_NODE_SECURITY_GROUPS` and `ORIGINCLOUD_NODE_PORT_RANGE`, generated from the kustomization |
 | RBAC | A `ClusterRole` with upstream's `system:cloud-controller-manager` permissions for the controllers it runs; a `Role` for its leader-election lease; the bindings every Kubernetes component's secure port needs |
 
 Everything goes to `kube-system`, and stays there: the secure port reads the
@@ -191,6 +191,8 @@ configMapGenerator:
       # - ORIGINCLOUD_REGION=eu-central1
       # Optional: the nodes' security groups, to keep NodePort rules in.
       # - ORIGINCLOUD_NODE_SECURITY_GROUPS=//network.origincloudapis.eu/projects/my-project/regions/eu-central1/securityGroups/my-group
+      # Optional: the cluster's NodePort range, if not 30000-32767.
+      # - ORIGINCLOUD_NODE_PORT_RANGE=30000-32767
 ```
 
 ```sh
@@ -442,41 +444,69 @@ manifests' `ConfigMap`), the cloud controller manager keeps ingress rules in
 those security groups that admit each `LoadBalancer` Service's clients on its
 NodePorts. The value is a comma-separated list of full names,
 `//network.origincloudapis.eu/projects/{project}/regions/{region}/securityGroups/{security_group}`.
-Name groups that the nodes' network interfaces are in: it doesn't check that.
+The groups must be in `--project`, or the cloud controller manager refuses to
+start. Name groups that the nodes' network interfaces are in: it doesn't check
+that.
+
+**With this flag, whoever can create a `LoadBalancer` Service can open its
+NodePorts, within `--node-port-range`, on every node in those groups.** Grant
+that Kubernetes permission accordingly.
 
 - **Rules**: in every listed group, one ingress rule per Service port and
   source range, for the port's protocol and NodePort. The source ranges are
   `spec.loadBalancerSourceRanges`, else the annotation
-  `service.beta.kubernetes.io/load-balancer-source-ranges`, else `0.0.0.0/0`.
-  Only IPv4 ranges are served: a Service with another value gets no load
-  balancer.
-- **Ownership**: each rule's description names the cluster, namespace,
-  Service and port, such as
-  `ccm.origincloud.eu cluster="my-cluster" service="default/web" port="TCP-443"`.
-  The cloud controller manager deletes only ingress rules with such a
-  description of its own cluster and the Service at hand, and changes no rule:
-  a new one is added before the old one is deleted. Don't edit or copy these
-  descriptions. Clusters that share a group need different `--cluster-name`s.
+  `service.beta.kubernetes.io/load-balancer-source-ranges`. Only IPv4 ranges
+  are served: a Service with another value gets no load balancer.
+- **Without source ranges**, an internet-facing load balancer's Service admits
+  `0.0.0.0/0`, and an internal one's the IPv4 range of its VPC. Name source
+  ranges for clients that reach an internal load balancer from elsewhere, such
+  as over a VPN.
+- **NodePort range**: rules are only made for NodePorts within
+  `--node-port-range`, or `ORIGINCLOUD_NODE_PORT_RANGE`, `30000-32767` by
+  default. A Service with a NodePort outside it gets no load balancer, and
+  loses its rules. Set it to the API server's `--service-node-port-range` if
+  that differs.
+- **Ownership**: each rule's description names the cluster (by `--cluster-name`
+  and by the UID of its `kube-system` namespace), the Service and the port,
+  such as
+  `ccm.origincloud.eu cluster="my-cluster" uid="0b8f…" service="default/web" port="TCP-443"`.
+  A long `<namespace>/<name>` is cut short and ends in `~` and a digest. The
+  cloud controller manager deletes only ingress rules with such a description
+  of its own cluster and the Service at hand, so clusters can share a group,
+  and changes no rule. Don't edit or copy these descriptions.
+  `--cluster-name` can be at most about 120 characters with this flag.
 - **When**: rules follow the Service when it changes and when the cloud
   controller manager starts, and are deleted with it. A rule you delete comes
   back at the next of these. A failure is a Warning event on the Service, and
   is retried.
+- **Changes** add the new rules first and delete the old ones only once all of
+  them exist in the group. While one can't be added, such as to a full group,
+  the Service's old rules stay there, even ones that admit more than the
+  Service now asks: see to the event.
 - **Health checks** need no rule: they come from `169.254.169.254`, on the
   node's own host, which security groups don't filter.
 - **Source ranges restrict clients only if no other rule admits them**:
-  remove rules that open the NodePort range (30000–32767) to more clients,
-  from every group the nodes' interfaces are in. For an internal load
-  balancer, clients in its own subnet arrive from the load balancer's address,
-  so their Service's ranges have to include that subnet.
+  remove rules that open the NodePort range to more clients, from every group
+  the nodes' interfaces are in. For an internal load balancer, clients in its
+  own subnet arrive from the load balancer's address, so their Service's
+  ranges have to include that subnet.
 - **Limits**: a group holds 120 rules by default, both directions together.
 - **Taking a group off the list**, or unsetting the flag, leaves its rules in
   it. Delete them yourself, found by their description.
 
-It needs `network.security_group.get`, to list a group's rules, and
-`network.security_group.update`, to add and delete them.
-`roles/compute.cloud-controller` holds neither: grant both, in a custom role,
-on the project of the listed groups to the cloud controller manager's service
-account.
+#### Permissions
+
+`roles/compute.cloud-controller` doesn't cover security groups. Also bind, to
+the cloud controller manager's service account:
+
+| What | Where | Why |
+|---|---|---|
+| `roles/network.security-group-rule-manager` | the project of the listed groups | `network.security_group.get` and `network.security_group_rule.{get,list,create,delete}`: listing, adding and deleting rules |
+| a custom role with `network.vpc.get` | the project | reading an internal load balancer's VPC, for a Service without source ranges; not needed without internal load balancers |
+
+A binding on the project lets the service account change the rules of **every**
+security group in it, not only the listed ones. The cloud controller manager
+only ever adds and removes its own ingress rules in the listed groups.
 
 ### Annotations
 
@@ -540,9 +570,10 @@ aren't supported either.
 ### Kubernetes permissions
 
 Beside what Kubernetes' cloud controller manager needs anyway, the provider
-patches Services (the `dns-name` annotation) and creates events on them.
-`deploy/rbac.yaml` grants both, and `hack/check_rbac.py` fails when either
-is missing.
+patches Services (the `dns-name` annotation) and creates events on them, and,
+with `--node-security-groups`, reads the namespace `kube-system` for the
+cluster's UID. `deploy/rbac.yaml` grants them, and `hack/check_rbac.py` fails
+when one is missing.
 
 ### Errors
 
@@ -583,9 +614,9 @@ source falls back to the other, no service account is impersonated, and
 
 The role covers the node part and the load balancer part: instances (read, and
 their tags), network load balancers and their listeners, target groups,
-floating IPs, subnets and network interfaces. It doesn't cover security
-groups, which `--node-security-groups` needs permissions for (see
-[Node security groups](#node-security-groups)).
+floating IPs, subnets and network interfaces. It doesn't cover security groups
+or VPCs, which `--node-security-groups` needs permissions for (see
+[Permissions](#permissions)).
 
 ## Flags
 
@@ -600,6 +631,7 @@ and these of its own:
 | `--project` | with `metadata`, the project of the instance it runs on; otherwise required | The project whose instances are the cluster's nodes |
 | `--region` | `$ORIGINCLOUD_REGION` | The region whose API to call; empty, the regionless one |
 | `--node-security-groups` | `$ORIGINCLOUD_NODE_SECURITY_GROUPS` | The [node security groups](#node-security-groups) to keep NodePort rules in; empty, none |
+| `--node-port-range` | `$ORIGINCLOUD_NODE_PORT_RANGE`, else `30000-32767` | With `--node-security-groups`, the NodePorts they may be opened on |
 
 With `--credentials=metadata` and no `--project`, the project is the one in the
 instance's name the metadata service answers (`GET /origin/v1/instance`). The

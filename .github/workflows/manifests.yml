@@ -58,8 +58,8 @@ jobs:
             echo "the check passed a role without the permissions the cloud controller manager needs"; exit 1
           fi
           cat report.txt
-          # One report per missing permission (4), and the total.
-          test "$(grep -c '' report.txt)" -eq 5
+          # One report per missing permission (5), and the total.
+          test "$(grep -c '' report.txt)" -eq 6
 
       - name: Render and check deploy/
         run: hack/check-manifests.sh

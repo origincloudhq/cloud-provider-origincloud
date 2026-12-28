@@ -1,7 +1,7 @@
 // Package cloud is the cloud controller manager's view of the Origin Cloud
 // API: the calls it makes on compute instances, network load balancers,
-// target groups, floating IPs, subnets, network interfaces, security group
-// rules and zones, as interfaces the provider depends on, and their
+// target groups, floating IPs, subnets, VPCs, network interfaces, security
+// group rules and zones, as interfaces the provider depends on, and their
 // implementation over go.origincloud.eu/sdk.
 package cloud
 
@@ -81,6 +81,11 @@ type Subnets interface {
 	GetSubnet(ctx context.Context, req *networkv1beta1.GetSubnetRequest) (*networkv1beta1.Subnet, error)
 }
 
+// VPCs are read for their address range.
+type VPCs interface {
+	GetVpc(ctx context.Context, req *networkv1beta1.GetVpcRequest) (*networkv1beta1.Vpc, error)
+}
+
 // NetworkInterfaces are read for their subnet.
 type NetworkInterfaces interface {
 	GetNetworkInterface(ctx context.Context, req *networkv1beta1.GetNetworkInterfaceRequest) (*networkv1beta1.NetworkInterface, error)
@@ -108,6 +113,7 @@ type Cloud struct {
 	Listeners         Listeners
 	TargetGroups      TargetGroups
 	Subnets           Subnets
+	VPCs              VPCs
 	NetworkInterfaces NetworkInterfaces
 	Zones             Zones
 	// SecurityGroupRules are those of the node security groups.
@@ -123,6 +129,7 @@ func New(client *core.Client) Cloud {
 		Listeners:          listeners{networkv1beta1.NewListenerClient(client)},
 		TargetGroups:       targetGroups{networkv1beta1.NewTargetGroupClient(client)},
 		Subnets:            networkv1beta1.NewSubnetClient(client),
+		VPCs:               networkv1beta1.NewVpcClient(client),
 		NetworkInterfaces:  networkv1beta1.NewNetworkInterfaceClient(client),
 		Zones:              locationv1beta1.NewLocationClient(client),
 		SecurityGroupRules: securityGroupRules{networkv1beta1.NewSecurityGroupRuleClient(client)},
