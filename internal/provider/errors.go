@@ -60,6 +60,9 @@ type Error struct {
 	Kind error
 	// Err is the API's error.
 	Err error
+	// Grant says what to grant for ErrPermissionDenied, when
+	// roles/compute.cloud-controller isn't it.
+	Grant string
 }
 
 func (e *Error) Error() string {
@@ -67,6 +70,8 @@ func (e *Error) Error() string {
 	switch {
 	case errors.Is(e.Kind, ErrUnauthenticated):
 		msg += " (the instance the cloud controller manager runs on needs a service account)"
+	case errors.Is(e.Kind, ErrPermissionDenied) && e.Grant != "":
+		msg += " (" + e.Grant + ")"
 	case errors.Is(e.Kind, ErrPermissionDenied):
 		msg += " (bind roles/compute.cloud-controller on the project to the service account the cloud controller manager's instance runs as)"
 	}

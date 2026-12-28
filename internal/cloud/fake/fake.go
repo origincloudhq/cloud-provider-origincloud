@@ -36,6 +36,8 @@ type Cloud struct {
 	loadBalancers map[string]*networkv1beta1.NetworkLoadBalancer
 	listeners     map[string]*networkv1beta1.Listener
 	targetGroups  map[string]*networkv1beta1.TargetGroup
+	groups        map[string]bool
+	rules         map[string]*networkv1beta1.SecurityGroupRule
 	requests      map[string]*request
 	ids           int
 
@@ -83,6 +85,8 @@ func New() *Cloud {
 		listeners:     map[string]*networkv1beta1.Listener{},
 		targetGroups:  map[string]*networkv1beta1.TargetGroup{},
 		requests:      map[string]*request{},
+		groups:        map[string]bool{},
+		rules:         map[string]*networkv1beta1.SecurityGroupRule{},
 		Calls:         map[string]int{},
 	}
 }
@@ -90,14 +94,15 @@ func New() *Cloud {
 // Cloud returns the fake as the provider's cloud.Cloud.
 func (c *Cloud) Cloud() cloud.Cloud {
 	return cloud.Cloud{
-		Instances:         instances{c},
-		FloatingIPs:       floatingIPs{c},
-		LoadBalancers:     loadBalancers{c},
-		Listeners:         listeners{c},
-		TargetGroups:      targetGroups{c},
-		Subnets:           subnets{c},
-		NetworkInterfaces: nics{c},
-		Zones:             zones{c},
+		SecurityGroupRules: securityGroupRules{c},
+		Instances:          instances{c},
+		FloatingIPs:        floatingIPs{c},
+		LoadBalancers:      loadBalancers{c},
+		Listeners:          listeners{c},
+		TargetGroups:       targetGroups{c},
+		Subnets:            subnets{c},
+		NetworkInterfaces:  nics{c},
+		Zones:              zones{c},
 	}
 }
 

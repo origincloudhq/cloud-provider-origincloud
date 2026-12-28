@@ -4,7 +4,8 @@
 // addresses, instance type, zone and region from the platform, the Node of
 // a deleted instance is deleted, and the Node of a stopped one is marked as
 // shut down. And it implements cloudprovider.LoadBalancer: a Service of
-// type LoadBalancer gets a network load balancer.
+// type LoadBalancer gets a network load balancer, and, if configured,
+// ingress rules in the nodes' security groups.
 //
 // It calls the platform's public REST API only, through the interfaces of
 // package cloud.
@@ -32,6 +33,10 @@ type Config struct {
 	// resource the provider creates is tagged with. It must be a valid tag
 	// value.
 	ClusterName string
+	// NodeSecurityGroups are the full names of the security groups the
+	// provider keeps ingress rules in that admit each LoadBalancer
+	// Service's clients on its NodePorts; none by default.
+	NodeSecurityGroups []string
 	// Services tells a Service's owner what the provider did with it; when
 	// nil, Initialize sets it up with the cluster's API.
 	Services Services
@@ -54,9 +59,11 @@ type Provider struct {
 	cloud       cloud.Cloud
 	project     string
 	clusterName string
-	zones       *zoneCache
-	services    Services
-	nodes       Nodes
+	// nodeGroups are the node security groups' relative names.
+	nodeGroups []string
+	zones      *zoneCache
+	services   Services
+	nodes      Nodes
 }
 
 var _ cloudprovider.Interface = (*Provider)(nil)
@@ -72,6 +79,10 @@ func New(cfg Config) (*Provider, error) {
 	if err := ValidClusterName(cfg.ClusterName); err != nil {
 		return nil, err
 	}
+	nodeGroups, err := parseNodeSecurityGroups(cfg.NodeSecurityGroups)
+	if err != nil {
+		return nil, err
+	}
 	ttl := cfg.ZoneCacheTTL
 	if ttl == 0 {
 		ttl = DefaultZoneCacheTTL
@@ -80,6 +91,7 @@ func New(cfg Config) (*Provider, error) {
 		cloud:       cfg.Cloud,
 		project:     cfg.Project,
 		clusterName: cfg.ClusterName,
+		nodeGroups:  nodeGroups,
 		zones:       &zoneCache{api: cfg.Cloud.Zones, ttl: ttl},
 		services:    cfg.Services,
 		nodes:       cfg.Nodes,

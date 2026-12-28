@@ -27,11 +27,15 @@ resources:
 #   names. Required: empty, the cloud controller manager refuses to start.
 # - ORIGINCLOUD_REGION is the region whose API to call. Optional: empty, the
 #   API's regionless endpoint is used.
+# - ORIGINCLOUD_NODE_SECURITY_GROUPS names the nodes' security groups, as
+#   comma-separated full names, to keep NodePort ingress rules in. Optional:
+#   empty, no security group is changed.
 configMapGenerator:
   - name: origincloud-cloud-controller-manager
     literals:
       - CLUSTER_NAME=
       - ORIGINCLOUD_REGION=
+      - ORIGINCLOUD_NODE_SECURITY_GROUPS=
 
 labels:
   - pairs:

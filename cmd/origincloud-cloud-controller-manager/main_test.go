@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -40,7 +41,7 @@ func TestTheProviderTakesNoCredentialFlag(t *testing.T) {
 			t.Errorf("flag --%s looks like it takes a credential: %s", f.Name, f.Usage)
 		}
 	})
-	if got := strings.Join(names, ","); got != "credentials,federated-token-file,project,region" {
+	if got := strings.Join(names, ","); got != "credentials,federated-token-file,node-security-groups,project,region" {
 		t.Errorf("the provider's flags are %v: a new one needs this test's review", names)
 	}
 
@@ -437,5 +438,14 @@ func TestARefusedExchangeFailsWithoutTheToken(t *testing.T) {
 				t.Errorf("%d exchanges and %d API calls, want an exchange and no call", f.exchanges, len(f.auth))
 			}
 		})
+	}
+}
+
+func TestTheNodeSecurityGroupsFlag(t *testing.T) {
+	t.Setenv("ORIGINCLOUD_NODE_SECURITY_GROUPS", " a, b ,,")
+	s := &settings{}
+	addFlags(pflag.NewFlagSet("origincloud", pflag.ContinueOnError), s)
+	if got := splitList(s.nodeGroups); !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("from the environment: %q", got)
 	}
 }

@@ -24,7 +24,8 @@ other `k8s.io/*` modules at `v0.37.4`).
 | Nodes (`InstancesV2`): provider ID, addresses, instance type, zone, region | Done |
 | Node lifecycle: deleted instances, stopped instances | Done |
 | Load balancers (`Service type=LoadBalancer`) on network load balancers | Done |
-| `loadBalancerSourceRanges`, node security groups kept in sync | Planned |
+| NodePort rules in the nodes' security groups, `loadBalancerSourceRanges` through them | Done, with `--node-security-groups` |
+| `loadBalancerSourceRanges` on the load balancer itself | Planned |
 | Container image release, install manifests | Done |
 | Routes, zones, clusters | Not offered |
 
@@ -42,7 +43,7 @@ kubeadm:
 | Object | What it is |
 |---|---|
 | `Deployment` `origincloud-cloud-controller-manager` | One replica with leader election. It tolerates the `node.cloudprovider.kubernetes.io/uninitialized` taint, which every node carries until the cloud controller manager initializes it, and the control-plane taints. It prefers a control-plane node. |
-| `ConfigMap` `origincloud-cloud-controller-manager` | `CLUSTER_NAME`, which becomes `--cluster-name`, and `ORIGINCLOUD_REGION`, generated from the kustomization |
+| `ConfigMap` `origincloud-cloud-controller-manager` | `CLUSTER_NAME`, which becomes `--cluster-name`, `ORIGINCLOUD_REGION` and `ORIGINCLOUD_NODE_SECURITY_GROUPS`, generated from the kustomization |
 | RBAC | A `ClusterRole` with upstream's `system:cloud-controller-manager` permissions for the controllers it runs; a `Role` for its leader-election lease; the bindings every Kubernetes component's secure port needs |
 
 Everything goes to `kube-system`, and stays there: the secure port reads the
@@ -179,7 +180,7 @@ project (see [Tags](#tags)). Set it in an overlay, a directory with this
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
-  - https://github.com/origincloudhq/cloud-provider-origincloud/deploy?ref=v0.3.0
+  - https://github.com/origincloudhq/cloud-provider-origincloud/deploy?ref=v0.4.0
 configMapGenerator:
   - name: origincloud-cloud-controller-manager
     namespace: kube-system
@@ -188,6 +189,8 @@ configMapGenerator:
       - CLUSTER_NAME=my-cluster
       # Optional: the region whose API to call. Empty, the regionless one.
       # - ORIGINCLOUD_REGION=eu-central1
+      # Optional: the nodes' security groups, to keep NodePort rules in.
+      # - ORIGINCLOUD_NODE_SECURITY_GROUPS=//network.origincloudapis.eu/projects/my-project/regions/eu-central1/securityGroups/my-group
 ```
 
 ```sh
@@ -422,13 +425,58 @@ provider whenever the Service or the set of nodes changes.
   `load-balancer.origincloud.eu/dns-name`.
 - **Clients' addresses**: the load balancer rewrites only the destination, so
   the nodes see the client's address. The nodes' security groups must admit
-  the clients on the NodePorts; the provider doesn't change security groups.
+  the clients on the NodePorts. The provider changes no security group unless
+  you name them with `--node-security-groups` (see
+  [Node security groups](#node-security-groups)).
 - **Deletion**: deleting the Service, or changing its type, deletes the
   listeners, then the target groups, then the load balancer, then the
   floating IPs the provider created, each found by its tags. A step that
   finds its resource gone is done, so a deletion that was cut short picks up
   where it stopped. Floating IPs named with the annotation
   `load-balancer.origincloud.eu/floating-ips` stay.
+
+### Node security groups
+
+With `--node-security-groups`, or `ORIGINCLOUD_NODE_SECURITY_GROUPS` (in the
+manifests' `ConfigMap`), the cloud controller manager keeps ingress rules in
+those security groups that admit each `LoadBalancer` Service's clients on its
+NodePorts. The value is a comma-separated list of full names,
+`//network.origincloudapis.eu/projects/{project}/regions/{region}/securityGroups/{security_group}`.
+Name groups that the nodes' network interfaces are in: it doesn't check that.
+
+- **Rules**: in every listed group, one ingress rule per Service port and
+  source range, for the port's protocol and NodePort. The source ranges are
+  `spec.loadBalancerSourceRanges`, else the annotation
+  `service.beta.kubernetes.io/load-balancer-source-ranges`, else `0.0.0.0/0`.
+  Only IPv4 ranges are served: a Service with another value gets no load
+  balancer.
+- **Ownership**: each rule's description names the cluster, namespace,
+  Service and port, such as
+  `ccm.origincloud.eu cluster="my-cluster" service="default/web" port="TCP-443"`.
+  The cloud controller manager deletes only ingress rules with such a
+  description of its own cluster and the Service at hand, and changes no rule:
+  a new one is added before the old one is deleted. Don't edit or copy these
+  descriptions. Clusters that share a group need different `--cluster-name`s.
+- **When**: rules follow the Service when it changes and when the cloud
+  controller manager starts, and are deleted with it. A rule you delete comes
+  back at the next of these. A failure is a Warning event on the Service, and
+  is retried.
+- **Health checks** need no rule: they come from `169.254.169.254`, on the
+  node's own host, which security groups don't filter.
+- **Source ranges restrict clients only if no other rule admits them**:
+  remove rules that open the NodePort range (30000–32767) to more clients,
+  from every group the nodes' interfaces are in. For an internal load
+  balancer, clients in its own subnet arrive from the load balancer's address,
+  so their Service's ranges have to include that subnet.
+- **Limits**: a group holds 120 rules by default, both directions together.
+- **Taking a group off the list**, or unsetting the flag, leaves its rules in
+  it. Delete them yourself, found by their description.
+
+It needs `network.security_group.get`, to list a group's rules, and
+`network.security_group.update`, to add and delete them.
+`roles/compute.cloud-controller` holds neither: grant both, in a custom role,
+on the project of the listed groups to the cloud controller manager's service
+account.
 
 ### Annotations
 
@@ -478,8 +526,9 @@ Service already has loses its listeners, so it serves nothing it wasn't asked
 to; it keeps its addresses.
 
 - `spec.loadBalancerSourceRanges`, and the annotation
-  `service.beta.kubernetes.io/load-balancer-source-ranges`: the load balancer
-  would admit every client.
+  `service.beta.kubernetes.io/load-balancer-source-ranges`, without
+  `--node-security-groups` (see [Node security groups](#node-security-groups)):
+  the load balancer would admit every client.
 - `spec.loadBalancerIP`: name existing floating IPs with
   `load-balancer.origincloud.eu/floating-ips` instead.
 - Ports of a protocol other than TCP and UDP, and ports without a NodePort
@@ -534,7 +583,9 @@ source falls back to the other, no service account is impersonated, and
 
 The role covers the node part and the load balancer part: instances (read, and
 their tags), network load balancers and their listeners, target groups,
-floating IPs, subnets and network interfaces.
+floating IPs, subnets and network interfaces. It doesn't cover security
+groups, which `--node-security-groups` needs permissions for (see
+[Node security groups](#node-security-groups)).
 
 ## Flags
 
@@ -548,6 +599,7 @@ and these of its own:
 | `--federated-token-file` | `$ORIGINCLOUD_OIDC_TOKEN_FILE` | With `federated-token-file`, the file holding the token to exchange |
 | `--project` | with `metadata`, the project of the instance it runs on; otherwise required | The project whose instances are the cluster's nodes |
 | `--region` | `$ORIGINCLOUD_REGION` | The region whose API to call; empty, the regionless one |
+| `--node-security-groups` | `$ORIGINCLOUD_NODE_SECURITY_GROUPS` | The [node security groups](#node-security-groups) to keep NodePort rules in; empty, none |
 
 With `--credentials=metadata` and no `--project`, the project is the one in the
 instance's name the metadata service answers (`GET /origin/v1/instance`). The

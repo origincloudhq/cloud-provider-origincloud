@@ -116,6 +116,9 @@ type lbSpec struct {
 	// by zone; nil when it names none.
 	floatingIPs map[string]string
 	ports       []portSpec
+	// sources are the ranges the node rules admit, sorted; nil when the
+	// provider keeps none.
+	sources []string
 }
 
 // portSpec is one Service port: a listener and its target group.
@@ -166,10 +169,11 @@ func (p portSpec) targetGroupProtocol() networkv1beta1.TargetGroup_Protocol {
 }
 
 // parseService reads what svc asks of its load balancer. A Service the
-// provider doesn't serve is a *refusedError.
-func parseService(cluster string, svc *v1.Service) (*lbSpec, error) {
-	if len(svc.Spec.LoadBalancerSourceRanges) > 0 || strings.TrimSpace(svc.Annotations[annotationSourceRanges]) != "" {
-		return nil, &refusedError{"loadBalancerSourceRanges are not supported yet, and the load balancer would admit every client"}
+// provider doesn't serve is a *refusedError. Source ranges are served only
+// with nodeRules, the node security groups that restrict the clients to them.
+func parseService(cluster string, svc *v1.Service, nodeRules bool) (*lbSpec, error) {
+	if !nodeRules && (len(svc.Spec.LoadBalancerSourceRanges) > 0 || strings.TrimSpace(svc.Annotations[annotationSourceRanges]) != "") {
+		return nil, &refusedError{"loadBalancerSourceRanges are not supported without --node-security-groups, and the load balancer would admit every client"}
 	}
 	if svc.Spec.LoadBalancerIP != "" {
 		return nil, &refusedError{"spec.loadBalancerIP is not supported; name existing floating IPs with the annotation " + AnnotationFloatingIPs + " instead"}
@@ -182,6 +186,13 @@ func parseService(cluster string, svc *v1.Service) (*lbSpec, error) {
 	}
 	if svc.UID == "" {
 		return nil, fmt.Errorf("the Service %s/%s has no UID", svc.Namespace, svc.Name)
+	}
+	if nodeRules {
+		sources, err := sourceRanges(svc)
+		if err != nil {
+			return nil, err
+		}
+		spec.sources = sources
 	}
 	if v, ok := svc.Annotations[AnnotationInternal]; ok {
 		internal, err := strconv.ParseBool(v)

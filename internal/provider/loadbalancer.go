@@ -33,14 +33,23 @@ func (p *Provider) GetLoadBalancerName(_ context.Context, clusterName string, sv
 }
 
 // GetLoadBalancer returns the status of the Service's load balancer, if it
-// has one.
+// has one. Node rules without a load balancer, such as of one that could not
+// be created, count as one: the service controller calls
+// EnsureLoadBalancerDeleted only for a load balancer that exists.
 func (p *Provider) GetLoadBalancer(ctx context.Context, clusterName string, svc *v1.Service) (*v1.LoadBalancerStatus, bool, error) {
 	if err := ValidClusterName(clusterName); err != nil {
 		return nil, false, err
 	}
 	lb, err := p.findLoadBalancer(ctx, clusterName, string(svc.UID))
-	if err != nil || lb == nil {
+	if err != nil {
 		return nil, false, err
+	}
+	if lb == nil {
+		left, err := p.hasNodeRules(ctx, clusterName, svc)
+		if err != nil || !left {
+			return nil, false, err
+		}
+		return &v1.LoadBalancerStatus{}, true, nil
 	}
 	return lbStatus(lb), true, nil
 }
@@ -48,18 +57,37 @@ func (p *Provider) GetLoadBalancer(ctx context.Context, clusterName string, svc 
 // EnsureLoadBalancer creates or updates the Service's network load
 // balancer: the lb-member tag on the nodes' instances, the load balancer
 // with its zonal parts, and a target group and a listener per Service
-// port. It returns the load balancer's status once it serves.
+// port; and the node rules that admit the Service's clients. It returns the
+// load balancer's status once it serves.
 func (p *Provider) EnsureLoadBalancer(ctx context.Context, clusterName string, svc *v1.Service, nodes []*v1.Node) (*v1.LoadBalancerStatus, error) {
 	if err := ValidClusterName(clusterName); err != nil {
 		return nil, err
 	}
-	spec, err := parseService(clusterName, svc)
+	spec, err := parseService(clusterName, svc, len(p.nodeGroups) > 0)
 	if refused := (*refusedError)(nil); errors.As(err, &refused) {
 		return nil, p.refuse(ctx, clusterName, svc, refused)
 	}
 	if err != nil {
 		return nil, err
 	}
+	// The rules go first, so that narrowed source ranges apply even while
+	// the load balancer fails; and their failure doesn't keep it from being
+	// brought up.
+	rulesErr := p.syncNodeRules(ctx, clusterName, svc, spec)
+	status, err := p.ensureLoadBalancer(ctx, clusterName, svc, spec, nodes)
+	if rulesErr == nil {
+		return status, err
+	}
+	// The service controller records no event for a RetryError, which would
+	// hide the rules' failure.
+	if retry := (*api.RetryError)(nil); err == nil || errors.As(err, &retry) {
+		return nil, rulesErr
+	}
+	return nil, errors.Join(err, rulesErr)
+}
+
+// ensureLoadBalancer is EnsureLoadBalancer without the node rules.
+func (p *Provider) ensureLoadBalancer(ctx context.Context, clusterName string, svc *v1.Service, spec *lbSpec, nodes []*v1.Node) (*v1.LoadBalancerStatus, error) {
 	members, err := p.members(ctx, nodes)
 	if err != nil {
 		return nil, err
@@ -116,16 +144,23 @@ func (p *Provider) UpdateLoadBalancer(ctx context.Context, clusterName string, s
 }
 
 // EnsureLoadBalancerDeleted deletes everything the provider created for
-// the Service, in this order: the listeners, the target groups, the load
-// balancer, and the floating IPs it created; floating IPs the Service
-// named stay. Each step finds its resources by their tags, waits on every
+// the Service: its node rules, and then, in this order, the listeners, the
+// target groups, the load balancer, and the floating IPs it created;
+// floating IPs the Service named stay. Each step finds its resources by their tags, waits on every
 // operation, and takes NOT_FOUND as done, so that it picks up where an
 // earlier attempt stopped. When none of the cluster's load balancers is
-// left, it removes the lb-member tag from the instances.
+// left, it removes the lb-member tag from the instances. Node rules that
+// can't be deleted don't keep the rest.
 func (p *Provider) EnsureLoadBalancerDeleted(ctx context.Context, clusterName string, svc *v1.Service) error {
 	if err := ValidClusterName(clusterName); err != nil {
 		return err
 	}
+	rulesErr := p.syncNodeRules(ctx, clusterName, svc, nil)
+	return errors.Join(rulesErr, p.deleteLoadBalancer(ctx, clusterName, svc))
+}
+
+// deleteLoadBalancer is EnsureLoadBalancerDeleted without the node rules.
+func (p *Provider) deleteLoadBalancer(ctx context.Context, clusterName string, svc *v1.Service) error {
 	uid := string(svc.UID)
 	lbs, err := p.findLoadBalancers(ctx, clusterName, uid)
 	if err != nil {
@@ -189,14 +224,14 @@ func (p *Provider) EnsureLoadBalancerDeleted(ctx context.Context, clusterName st
 
 // refuse takes away the listeners of a Service the provider doesn't
 // serve, if it has a load balancer, so that it serves nothing it wasn't
-// asked to; the load balancer and its addresses stay. It returns the
-// refusal, which the service controller records as a Warning event.
+// asked to, and its node rules; the load balancer and its addresses stay. It
+// returns the refusal, which the service controller records as a Warning event.
 func (p *Provider) refuse(ctx context.Context, clusterName string, svc *v1.Service, refused *refusedError) error {
 	lb, err := p.findLoadBalancer(ctx, clusterName, string(svc.UID))
 	if err == nil && lb != nil {
 		err = p.deleteListeners(ctx, lb)
 	}
-	if err != nil {
+	if err := errors.Join(err, p.syncNodeRules(ctx, clusterName, svc, nil)); err != nil {
 		return errors.Join(refused, err)
 	}
 	return refused
