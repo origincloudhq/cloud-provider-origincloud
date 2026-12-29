@@ -18,6 +18,7 @@ import (
 	computev1beta1 "go.origincloud.eu/sdk/compute/v1beta1"
 	"go.origincloud.eu/sdk/core"
 	cliflag "k8s.io/component-base/cli/flag"
+	"k8s.io/component-base/metrics/legacyregistry"
 )
 
 // credentialName is how hack/check_no_credentials.py recognizes a
@@ -447,5 +448,38 @@ func TestTheNodeSecurityGroupsFlag(t *testing.T) {
 	addFlags(pflag.NewFlagSet("origincloud", pflag.ContinueOnError), s)
 	if got := splitList(s.nodeGroups); !slices.Equal(got, []string{"a", "b"}) {
 		t.Errorf("from the environment: %q", got)
+	}
+}
+
+// The client the provider gets counts its calls in the metrics.
+func TestTheClientCountsItsCalls(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(api.Close)
+	client, err := newClient(context.Background(), "", core.AccessToken("t"), core.WithEndpoint(api.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	counted := func() (n float64) {
+		families, err := legacyregistry.DefaultGatherer.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, family := range families {
+			if family.GetName() == "origincloud_ccm_api_requests_total" {
+				for _, m := range family.GetMetric() {
+					n += m.GetCounter().GetValue()
+				}
+			}
+		}
+		return n
+	}
+	before := counted()
+	if _, err := computev1beta1.NewInstanceClient(client).GetInstance(context.Background(), &computev1beta1.GetInstanceRequest{Name: "projects/p/zones/eu-central1-az1/instances/i-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := counted() - before; got != 1 {
+		t.Fatalf("%v calls counted, want 1", got)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 
@@ -196,6 +197,7 @@ func newClient(ctx context.Context, region string, credentials core.Credentials,
 		core.WithImpersonateServiceAccount(""),
 		core.WithUserAgent("origincloud-cloud-controller-manager/" + version),
 		core.WithRegion(region),
+		core.WithHTTPClient(&http.Client{Transport: cloud.CountCalls(http.DefaultTransport)}),
 	}
 	return core.NewClient(ctx, append(opts, extra...)...)
 }

@@ -620,6 +620,72 @@ floating IPs, subnets and network interfaces. It doesn't cover security groups
 or VPCs, which `--node-security-groups` needs permissions for (see
 [Permissions](#permissions)).
 
+## Metrics
+
+The secure port (`10258`) serves Prometheus metrics at `/metrics`: the usual
+ones of Kubernetes' components, and these for the calls to the Origin Cloud
+API:
+
+| Metric | Labels | What it is |
+|---|---|---|
+| `origincloud_ccm_api_requests_total` | `service`, `method`, `code` | Requests to the API |
+| `origincloud_ccm_api_request_duration_seconds` | `service`, `method` | Histogram of their latency, until the answer has arrived |
+
+- `service` is the API called: `compute`, `network` or `location`.
+- `method` is the RPC, such as `ListInstances` or
+  `UpdateNetworkLoadBalancer`.
+- `code` is `OK` or the error's reason, such as `NOT_FOUND` or
+  `RESOURCE_EXHAUSTED`. A change that fails after the API accepted it shows on
+  the `WaitOperation` that reports it, with the failure's reason. A request
+  that got no answer is `NO_RESPONSE`, `DEADLINE_EXCEEDED` or `CANCELLED`,
+  and an answer that isn't the API's, such as a proxy's, `HTTP_<status>`.
+
+Every request counts: each page of a list, each poll of an operation
+(`WaitOperation`) and each attempt the SDK retries. Requests for access
+tokens aren't counted. A series appears with its first request. Both metrics
+are alpha, in Kubernetes' sense: they may still change.
+
+`/metrics` needs a bearer token of a caller that may `get` the non-resource
+URL `/metrics`. Bind such a role to the service account that scrapes, here
+`monitoring/prometheus`:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: metrics-reader
+rules:
+  - nonResourceURLs: ["/metrics"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus-reads-metrics
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: metrics-reader
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: monitoring
+```
+
+Then, from a machine that reaches the node the cloud controller manager runs
+on (its certificate is self-signed, hence `-k`):
+
+```sh
+curl -sk -H "Authorization: Bearer $(kubectl -n monitoring create token prometheus)" \
+  https://<node address>:10258/metrics | grep origincloud_ccm
+```
+
+The rate of requests per method over a quiet window, in PromQL:
+
+```promql
+sum by (service, method) (rate(origincloud_ccm_api_requests_total[10m]))
+```
+
 ## Flags
 
 The cloud controller manager takes Kubernetes' usual flags
