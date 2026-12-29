@@ -404,7 +404,9 @@ provider whenever the Service or the set of nodes changes.
   `node.kubernetes.io/exclude-from-external-load-balancers`. Every target
   group selects exactly that tag, so a node change changes no target group.
   When the cluster has no load balancer left, the tag goes from every
-  instance.
+  instance. Changing it never undoes another writer's tag change: each update
+  carries the instance's `etag`, and when the instance has changed since it
+  was read, the provider reads it again and retries.
 - **Health checks**:
 
   | Service | Health check |
