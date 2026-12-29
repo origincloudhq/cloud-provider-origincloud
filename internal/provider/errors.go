@@ -82,6 +82,13 @@ func (e *Error) Error() string {
 // either.
 func (e *Error) Unwrap() []error { return []error{e.Kind, e.Err} }
 
+// isConflict reports whether the API refused a change with CONFLICT, such as
+// an update whose etag the resource no longer has.
+func isConflict(err error) bool {
+	var apiErr *core.Error
+	return errors.As(err, &apiErr) && apiErr.Reason == "CONFLICT"
+}
+
 func kindOf(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil

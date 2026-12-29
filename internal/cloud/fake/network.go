@@ -292,7 +292,8 @@ func (c *Cloud) RequestsOf(kind string) []string {
 }
 
 // UpdateInstance changes an instance's tags; the fake takes no other
-// field.
+// field. An etag the instance no longer has when the change takes effect is
+// CONFLICT.
 func (i instances) UpdateInstance(_ context.Context, req *computev1beta1.UpdateInstanceRequest) (cloud.Operation[*computev1beta1.Instance], error) {
 	c := i.c
 	c.mu.Lock()
@@ -311,8 +312,11 @@ func (i instances) UpdateInstance(_ context.Context, req *computev1beta1.UpdateI
 		if !ok {
 			return nil, APIError("NOT_FOUND", "instance %s not found", name)
 		}
+		if etag := req.GetInstance().GetEtag(); etag != "" && etag != etagOf(inst) {
+			return nil, APIError("CONFLICT", "instance %s changed since it was read", name)
+		}
 		inst.Tags = maps.Clone(req.GetInstance().GetTags())
-		return proto.Clone(inst).(*computev1beta1.Instance), nil
+		return read(inst), nil
 	})
 }
 

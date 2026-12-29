@@ -11,6 +11,7 @@ package fake
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"iter"
 	"slices"
@@ -122,7 +123,7 @@ func (c *Cloud) Instance(name string) *computev1beta1.Instance {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if i, ok := c.instances[name]; ok {
-		return proto.Clone(i).(*computev1beta1.Instance)
+		return read(i)
 	}
 	return nil
 }
@@ -169,6 +170,30 @@ func zoneParent(parent string) (string, error) {
 	return parent + "/", nil
 }
 
+// read returns a copy of i as the API answers a read, with its etag.
+func read(i *computev1beta1.Instance) *computev1beta1.Instance {
+	out := proto.Clone(i).(*computev1beta1.Instance)
+	out.Etag = etagOf(i)
+	return out
+}
+
+// etagOf is the version of i: it changes with the fields the API's etag
+// follows.
+func etagOf(i *computev1beta1.Instance) string {
+	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(&computev1beta1.Instance{
+		State:            i.GetState(),
+		StateReason:      i.GetStateReason(),
+		InstanceType:     i.GetInstanceType(),
+		Tags:             i.GetTags(),
+		ServiceAccount:   i.GetServiceAccount(),
+		ShutdownBehavior: i.GetShutdownBehavior(),
+	})
+	if err != nil {
+		panic(err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
 type instances struct{ c *Cloud }
 
 func (i instances) GetInstance(_ context.Context, req *computev1beta1.GetInstanceRequest) (*computev1beta1.Instance, error) {
@@ -181,7 +206,7 @@ func (i instances) GetInstance(_ context.Context, req *computev1beta1.GetInstanc
 	if !ok {
 		return nil, APIError("NOT_FOUND", "instance %s not found", req.GetName())
 	}
-	return proto.Clone(inst).(*computev1beta1.Instance), nil
+	return read(inst), nil
 }
 
 func (i instances) AllInstances(_ context.Context, req *computev1beta1.ListInstancesRequest) iter.Seq2[*computev1beta1.Instance, error] {
@@ -194,7 +219,7 @@ func (i instances) AllInstances(_ context.Context, req *computev1beta1.ListInsta
 			if prefix, err = zoneParent(req.GetParent()); err == nil {
 				for name, inst := range i.c.instances {
 					if strings.HasPrefix(name, prefix+"instances/") && !i.c.hidden(name) {
-						found = append(found, proto.Clone(inst).(*computev1beta1.Instance))
+						found = append(found, read(inst))
 					}
 				}
 			}

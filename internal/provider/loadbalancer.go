@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	cloudprovider "k8s.io/cloud-provider"
 	"k8s.io/cloud-provider/api"
 	"k8s.io/klog/v2"
@@ -317,7 +318,60 @@ func (p *Provider) syncMembers(ctx context.Context, clusterName string, members 
 	return nil
 }
 
+// memberTagBackoff bounds the attempts to write an instance's member tag
+// while the instance changes between the read and the write.
+var memberTagBackoff = wait.Backoff{Duration: 100 * time.Millisecond, Factor: 2, Jitter: 0.1, Steps: 5}
+
+// setMemberTag puts the member tag on inst, or takes it off. An update
+// replaces all of the instance's tags, so it carries the etag of the read
+// the tags come from: the API refuses it with CONFLICT when the instance has
+// changed since, and another writer's change is never undone. Then the
+// instance is read again, and the change applied to what it holds now.
 func (p *Provider) setMemberTag(ctx context.Context, inst *computev1beta1.Instance, clusterName string, on bool) error {
+	backoff := memberTagBackoff
+	for {
+		err := p.writeMemberTag(ctx, inst, clusterName, on)
+		if !isConflict(err) || backoff.Steps <= 1 {
+			return err
+		}
+		klog.V(2).InfoS("The instance changed since it was read, reading it again", "instance", inst.GetName(), "err", err)
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), err)
+		case <-time.After(backoff.Step()):
+		}
+		inst, err = p.rereadMember(ctx, inst.GetName(), clusterName, on)
+		if err != nil || inst == nil {
+			return err
+		}
+	}
+}
+
+// rereadMember reads the instance of name again before another attempt to
+// write its member tag. It returns nil when nothing is left to write: the
+// instance is gone or terminated, or its member tag is as wanted already. An
+// instance that no longer carries the cluster's tag is not made a member.
+func (p *Provider) rereadMember(ctx context.Context, name, clusterName string, on bool) (*computev1beta1.Instance, error) {
+	inst, err := p.cloud.Instances.GetInstance(ctx, &computev1beta1.GetInstanceRequest{Name: name})
+	if err != nil {
+		err = apiError(err, "getting instance "+name)
+		if errors.Is(err, ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if inst.GetState() == computev1beta1.Instance_TERMINATED || (inst.GetTags()[TagLBMember] == clusterName) == on {
+		return nil, nil
+	}
+	if on && inst.GetTags()[TagCluster] != p.clusterName {
+		return nil, fmt.Errorf("%w: instance %s lost the tag %s=%s", errNotClusterInstance, name, TagCluster, p.clusterName)
+	}
+	return inst, nil
+}
+
+// writeMemberTag makes one attempt to write inst's tags with the member tag
+// on or off, on condition that the instance is still as inst has it.
+func (p *Provider) writeMemberTag(ctx context.Context, inst *computev1beta1.Instance, clusterName string, on bool) error {
 	tags := maps.Clone(inst.GetTags())
 	if tags == nil {
 		tags = map[string]string{}
@@ -330,7 +384,7 @@ func (p *Provider) setMemberTag(ctx context.Context, inst *computev1beta1.Instan
 		delete(tags, TagLBMember)
 	}
 	op, err := p.cloud.Instances.UpdateInstance(ctx, &computev1beta1.UpdateInstanceRequest{
-		Instance:   &computev1beta1.Instance{Name: inst.GetName(), Tags: tags},
+		Instance:   &computev1beta1.Instance{Name: inst.GetName(), Tags: tags, Etag: inst.GetEtag()},
 		UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"tags"}},
 	})
 	if err == nil {
